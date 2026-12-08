@@ -10,19 +10,19 @@
   - Gemini: `agy usage --json`, Antigravity's own quota read (agy 1.5.22 on, 7 Dec 2026),
     with the Google sign-in agy keeps in Windows Credential Manager. Only on a PC where
     Antigravity's CLI is installed; elsewhere the widget shows no Gemini row.
-  - Grok:   GET https://cli-chat-proxy.grok.com/v1/billing?format=credits, the same read
-    Grok Build's /usage makes (its source, xai-org/grok-build, read 7 Dec 2026), with the
-    sign-in Grok Build keeps in ~/.grok/auth.json. Only where Grok Build is signed in.
-    Written without a Grok account to try it on.
+  - Grok:   `grok usage --json`, Grok Build's own read of the plan's limit (Grok Build
+    2.0.15 on, 8 Dec 2026), whichever way Grok Build is signed in. Only on a PC where Grok
+    Build is installed. Read every 5 minutes while Grok is open, every 30 when it is not.
   None is a model call: no tokens and no usage allowance are spent. One read of each
-  every 5 minutes.
+  every 5 minutes. agy and grok run hidden, with their own update checks turned off for
+  the widget's read, so no window flashes.
 
-  Sign-ins: each read takes the access token from the tool's own sign-in file
-  (~/.claude/.credentials.json, ~/.codex/auth.json, ~/.grok/auth.json), fresh on every
-  poll, and sends it only to that tool's own host. The widget never refreshes a token (that
-  would rotate the refresh token under Claude Code, Codex or Grok Build and could sign them
-  out), never writes any of those files, and never logs or stores a token, email or
-  account id. Grok's token lasts about 6 hours, so an unused Grok shows expired sooner. When a token has expired
+  Sign-ins: the Claude and Codex reads take the access token from the tool's own sign-in
+  file (~/.claude/.credentials.json, ~/.codex/auth.json), fresh on every poll, and send it
+  only to that tool's own host. The widget never refreshes a token (that would rotate the
+  refresh token under Claude Code or Codex and could sign them out), never writes any of
+  those files, and never logs or stores a token, email or account id. Gemini and Grok are
+  read through their own CLIs, which handle their own sign-ins. When a token has expired
   the widget says so and keeps showing the last reading; using the tool once renews it.
 
   Pace: every reading is kept (percent and time, per window) in history.json. The burn
@@ -234,6 +234,12 @@ $script:FetchScript = {
     if (-not (Test-Path $agy)) { throw 'NOAGY' }
     $psi = New-Object System.Diagnostics.ProcessStartInfo($agy, 'usage --json')
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+    # Without this, every read more than 15 minutes after agy's last update check starts its
+    # background updater, detached, which runs `agy --version` in a console of its own: a
+    # terminal window flashed on screen every 15 minutes (8 Dec 2026, seen as "PowerShell
+    # flashes up"). Only the exact value true turns it off (1, TRUE and yes do not, agy
+    # 1.5.26). agy still updates itself whenever it is used.
+    $psi.EnvironmentVariables['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
     $pr = [System.Diagnostics.Process]::Start($psi)
     $null = $pr.StandardError.ReadToEndAsync()
     $raw = $pr.StandardOutput.ReadToEnd()
@@ -264,69 +270,65 @@ $script:FetchScript = {
     if ([string]$_.Exception.Message -eq 'NOAGY') { $gemini = $null } else { $gemini.error = Get-Reason 'Antigravity' $_ }
   }
 
-  # Grok (7 Dec 2026): the read Grok Build's /usage makes (xai-org/grok-build,
-  # crates/codegen/xai-grok-shell/src/extensions/billing.rs, read 7 Dec 2026): GET
-  # cli-chat-proxy.grok.com/v1/billing?format=credits with the sign-in Grok Build keeps in
-  # auth.json ($GROK_AUTH_PATH, else $GROK_HOME\auth.json, else ~\.grok\auth.json), one
-  # entry a sign-in scope. One pool, weekly or monthly, shared by every Grok product (chat,
-  # Build, Imagine). Its token lasts about 6 hours and only Grok Build renews it, so an
-  # unused Grok shows "sign-in expired" over its last reading. The reply leaves out a
-  # percent of 0 (proto3 JSON drops zero values). Written without a Grok account to try it
-  # on: from Grok Build's source, and the three headers a menu bar tool that reads the
-  # same sends. No sign-in (or only an API key, which has no plan pool), no row.
+  # Grok (8 Dec 2026): `grok usage --json`, Grok Build's own read of the plan's limit (2.0.15
+  # on). It answers for every way Grok Build signs in (xAI, SuperGrok, a Cursor account), and
+  # Grok renews its own sign-in, so the widget never opens Grok's auth.json. The first try (7
+  # Dec) sent auth.json's token to cli-chat-proxy.grok.com/v1/billing, as Grok Build's open
+  # source does, and the first real account it met, a Cursor sign-in, was refused (401). One
+  # pool, weekly or monthly, shared by every Grok product. The read needs Grok's background
+  # service: with no Grok open it starts one for about 8 seconds (node, hidden, gone after),
+  # so then Grok is read every 30 minutes rather than every poll. The runspace is kept from
+  # read to read, so it remembers the last one. No Grok Build on the PC, or one signed in
+  # only with an API key or another model endpoint (no plan pool): no row.
   $grok = @{ ok = $false; error = $null; plan = $null; windows = @(); extra = $null }
   try {
-    $gp = $env:GROK_AUTH_PATH
-    if (-not $gp) {
-      $gh = $env:GROK_HOME
-      if (-not $gh) { $gh = Join-Path $env:USERPROFILE '.grok' }
-      $gp = Join-Path $gh 'auth.json'
+    $gh = $env:GROK_HOME
+    if (-not $gh) { $gh = Join-Path $env:USERPROFILE '.grok' }
+    $gx = Join-Path $gh 'bin\grok.exe'
+    if (-not (Test-Path $gx)) { throw 'NOGROK' }
+    $open = @(Get-Process -Name grok, gork, agent, agent-host, node -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($gh, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+    if (-not $open -and $global:UsageWidgetGrokAt -and ($now - $global:UsageWidgetGrokAt) -lt 1800) {
+      $grok = @{ skip = $true }
+    } else {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo($gx, 'usage --json')
+      $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+      $psi.EnvironmentVariables['NO_COLOR'] = '1'
+      # No update check from the widget's read, so no updater of Grok's can open a window
+      # (agy's did: see the Gemini read). Grok updates itself whenever it is used.
+      $psi.EnvironmentVariables['GROK_DISABLE_AUTOUPDATER'] = '1'
+      $pr = [System.Diagnostics.Process]::Start($psi)
+      $errTask = $pr.StandardError.ReadToEndAsync()
+      $outTask = $pr.StandardOutput.ReadToEndAsync()
+      if (-not $pr.WaitForExit(45000)) { try { $pr.Kill() } catch {}; throw 'GROK:Grok Build usage read timed out' }
+      $global:UsageWidgetGrokAt = $now
+      $err = [string]$errTask.Result
+      $j = $null
+      try { $j = $outTask.Result | ConvertFrom-Json } catch {}
+      if (-not $j -or -not $j.status) {
+        if ($err -match '(?i)unrecognized|unexpected argument|subcommand') { throw 'GROK:Update Grok Build to show its usage (grok update)' }
+        if ($err -match '(?i)sign.?in|log.?in|auth') { throw 'GROK:Not signed in to Grok Build: run grok once' }
+        $first = @($err -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch 'still waiting' })
+        if ($first.Count) { throw ('GROK:Grok Build: ' + $first[0].Trim()) }
+        throw 'GROK:Grok Build gave no usage figures'
+      }
+      $st = [string]$j.status
+      if ($st -match '(?i)api.?key|endpoint') { throw 'NOGROK' }
+      if ($st -match '(?i)team') { throw 'GROK:Your team manages this plan''s limits' }
+      if ($st -ne 'ok') { throw 'GROK:Grok has no usage figures for this plan' }
+      $plan = [string]$j.plan
+      if ($plan -eq 'Super') { $plan = 'SuperGrok' }
+      $grok.plan = $plan
+      $reset = $null
+      try { $reset = ConvertTo-Epoch $j.resetsAt } catch {}
+      if ([string]$j.period -match '(?i)month') { $len = 2592000; $lab = 'Monthly'; $wk = 'grok:monthly' } else { $len = 604800; $lab = 'Weekly'; $wk = 'grok:weekly' }
+      $w = @{ key = $wk; label = $lab; pct = [math]::Round([double]$j.usedPercent, 1); resetsAt = $reset; windowSec = $len }
+      if (-not $reset) { $w.idle = $true }
+      $grok.windows = @($w)
+      # Pay as you go past the plan, in US cents, while it is turned on.
+      $pg = $j.payAsYouGo
+      if ($pg -and [string]$pg.mode -notmatch '(?i)disabled|off|none' -and $null -ne $pg.usedCents) { $grok.extra = @{ amount = [double]$pg.usedCents / 100; currency = 'USD' } }
+      $grok.ok = $true
     }
-    if (-not (Test-Path $gp)) { throw 'NOGROK' }
-    $store = Get-Content $gp -Raw | ConvertFrom-Json
-    # The sign-in that lasts longest, if there are several (a team and a personal one).
-    $best = $null
-    foreach ($sp in @($store.PSObject.Properties)) {
-      $e = $sp.Value
-      if ($sp.Name -eq 'xai::api_key' -or -not $e -or -not $e.PSObject.Properties['key'] -or -not [string]$e.key) { continue }
-      $exp = $null
-      if ($e.expires_at) { try { $exp = ConvertTo-Epoch $e.expires_at } catch {} }
-      if (-not $best -or ($exp -and (-not $best.exp -or $exp -gt $best.exp))) { $best = @{ key = [string]$e.key; exp = $exp } }
-    }
-    $store = $null; $e = $null
-    if (-not $best) { throw 'NOGROK' }
-    if ($best.exp -and $best.exp -lt $now) { throw 'EXPIRED' }
-    $hdr = @{ Authorization = 'Bearer ' + $best.key; 'X-XAI-Token-Auth' = 'xai-grok-cli' }
-    $best = $null
-    $r = Invoke-RestMethod -Uri 'https://cli-chat-proxy.grok.com/v1/billing?format=credits' -Headers $hdr -UserAgent $ua -TimeoutSec 20
-    $hdr = $null
-    $c = $r.config
-    if (-not $c) { throw 'GROK:Grok sent no usage figures' }
-    $per = $c.currentPeriod
-    $endRaw = $c.billingPeriodEnd; $startRaw = $c.billingPeriodStart; $kind = ''
-    if ($per) { $endRaw = $per.end; $startRaw = $per.start; $kind = [string]$per.type }
-    if ($null -ne $c.creditUsagePercent) { $pct = [double]$c.creditUsagePercent }
-    elseif ($per) { $pct = 0.0 }
-    elseif ($c.monthlyLimit -and [double]$c.monthlyLimit.val -gt 0) { $pct = 100 * [double]$c.used.val / [double]$c.monthlyLimit.val }
-    else { throw 'GROK:Grok sent no usage figures' }
-    $reset = $null; $began = $null
-    if ($endRaw) { $reset = ConvertTo-Epoch $endRaw }
-    if ($startRaw) { $began = ConvertTo-Epoch $startRaw }
-    # The period's type says weekly or monthly; failing that, its length does.
-    $len = 604800
-    if ($kind -match 'MONTH') { $len = 2592000 }
-    elseif ($kind -notmatch 'WEEK' -and $reset -and $began -and $reset -gt $began) { $len = $reset - $began }
-    if ([math]::Abs($len - 604800) -lt 86400) { $len = 604800; $lab = 'Weekly'; $wk = 'grok:weekly' }
-    elseif ($len -ge 2332800) { $lab = 'Monthly'; $wk = 'grok:monthly' }
-    else { $lab = ('{0:0.#}-day' -f ($len / 86400)); $wk = "grok:$len" }
-    $w = @{ key = $wk; label = $lab; pct = [math]::Round($pct, 1); resetsAt = $reset; windowSec = $len }
-    if (-not $reset) { $w.idle = $true }
-    $grok.windows = @($w)
-    # On-demand spending past the plan, in US cents, once it is turned on.
-    $od = $null
-    if ($c.onDemandUsed) { $od = [double]$c.onDemandUsed.val }
-    if (($od -and $od -gt 0) -or ($c.onDemandCap -and [double]$c.onDemandCap.val -gt 0)) { $grok.extra = @{ amount = [double]$od / 100; currency = 'USD' } }
-    $grok.ok = $true
   } catch {
     if ([string]$_.Exception.Message -eq 'NOGROK') { $grok = $null } else { $grok.error = Get-Reason 'Grok Build' $_ }
   }
@@ -625,6 +627,8 @@ function Add-Sample([string]$Key, [int64]$At, [double]$Pct, [int64]$ResetsAt, [i
 function Merge-Reading($Res) {
   foreach ($name in 'claude', 'codex', 'gemini', 'grok') {
     $p = $Res.$name
+    # Grok not read this time (no Grok open, read under 30 minutes ago): its row stays as it was.
+    if ($p -and $p.skip) { continue }
     # Gemini only where Antigravity's CLI is installed, Grok only where Grok Build is signed
     # in: none there, no row.
     if (-not $p) { $script:State[$name] = $null; continue }
@@ -664,6 +668,11 @@ function Format-Left([double]$Sec) {
   if ($h -ge 1) { return ('{0}h {1:00}m' -f $h, $m) }
   return ('{0}m' -f $m)
 }
+
+# A reset or run-out time always reads as short day, date and time ("Wed Dec 9 5:08 PM"), so
+# one row never says "Wed" while the next says "Dec 14" (8 Dec 2026). Format-When stays for
+# the header and status times, where today's time alone is enough.
+function Format-Due([int64]$Epoch) { [DateTimeOffset]::FromUnixTimeSeconds($Epoch).LocalDateTime.ToString('ddd MMM d h:mm tt') }
 
 function Format-When([int64]$Epoch) {
   $t = [DateTimeOffset]::FromUnixTimeSeconds($Epoch).LocalDateTime
@@ -744,13 +753,13 @@ function Measure-RowInfo($W, [int64]$Now) {
   }
   $r = [int64]$W.resetsAt
   if ($r -le $Now) {
-    $info.reset = 'Reset at ' + (Format-When $r) + ': waiting for a new reading'; $info.resetShort = 'reset ' + (Format-When $r) + ', refreshing'
+    $info.reset = 'Reset at ' + (Format-Due $r) + ': waiting for a new reading'; $info.resetShort = 'reset ' + (Format-Due $r) + ', refreshing'
     $info.stale = $true
     return $info
   }
-  $info.reset = 'Resets ' + (Format-When $r) + $script:Dot + 'in ' + (Format-Left ($r - $Now))
-  $info.resetShort = 'resets ' + (Format-When $r) + ' (' + (Format-Left ($r - $Now)) + ')'
-  if ($pct -ge 100) { $info.pace = 'Limit reached: back at the reset'; $info.paceShort = 'limit reached'; $info.outShort = 'limit reached, back ' + (Format-When $r); $info.level = 'danger'; return $info }
+  $info.reset = 'Resets ' + (Format-Due $r) + $script:Dot + 'in ' + (Format-Left ($r - $Now))
+  $info.resetShort = 'resets ' + (Format-Due $r) + ' (' + (Format-Left ($r - $Now)) + ')'
+  if ($pct -ge 100) { $info.pace = 'Limit reached: back at the reset'; $info.paceShort = 'limit reached'; $info.outShort = 'limit reached, back ' + (Format-Due $r); $info.level = 'danger'; return $info }
   $p = Get-Pace $W.key $pct $r ([int64]$W.windowSec) $Now
   if ($null -eq $p.rate) {
     $wait = '10 minutes'; $waitShort = 'pace after 10 min'
@@ -763,9 +772,9 @@ function Measure-RowInfo($W, [int64]$Now) {
     if ($p.short -or $p.rate * 86400 -ge 100) { $rt = '{0:0.0}%/h' -f ($p.rate * 3600) } else { $rt = '{0:0.0}%/day' -f ($p.rate * 86400) }
     $info.projected = $p.projected
     if ($p.hitAt -and $p.hitAt -lt $r) {
-      $info.pace = 'Pace ' + $rt + ' (' + $p.basis + '): runs out ' + (Format-When $p.hitAt) + ', ' + (Format-Left ($r - $p.hitAt)) + ' early'
-      $info.paceShort = $rt + $arrow + 'out ' + (Format-When $p.hitAt)
-      $info.outShort = 'out ' + (Format-When $p.hitAt)
+      $info.pace = 'Pace ' + $rt + ' (' + $p.basis + '): runs out ' + (Format-Due $p.hitAt) + ', ' + (Format-Left ($r - $p.hitAt)) + ' early'
+      $info.paceShort = $rt + $arrow + 'out ' + (Format-Due $p.hitAt)
+      $info.outShort = 'out ' + (Format-Due $p.hitAt)
       $info.level = 'danger'
     } else {
       $info.pace = 'Pace ' + $rt + ' (' + $p.basis + '): about ' + ('{0:0}' -f [math]::Min(100, $p.projected)) + '% at reset'
