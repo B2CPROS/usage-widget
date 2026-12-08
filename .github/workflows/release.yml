@@ -1,0 +1,43 @@
+# A pushed tag vX.Y.Z publishes release X.Y.Z, once both scripts pass the checks below.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the scripts and the version
+        shell: powershell
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $want = $env:TAG.TrimStart('v')
+          foreach ($f in 'UsageWidget.ps1', 'install.ps1') {
+            $path = (Resolve-Path $f).Path
+            $errs = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errs)
+            if ($errs.Count) { throw "$f does not parse: $($errs[0])" }
+            $bytes = [IO.File]::ReadAllBytes($path)
+            if ([Array]::FindIndex($bytes, [Predicate[byte]]{ param($b) $b -gt 127 }) -ge 0) { throw "$f is not plain ASCII" }
+          }
+          $m = Select-String -Path UsageWidget.ps1 -Pattern "^\`$script:Version = '([^']+)'" | Select-Object -First 1
+          if (-not $m) { throw 'UsageWidget.ps1 has no $script:Version line' }
+          $have = $m.Matches[0].Groups[1].Value
+          if ($have -ne $want) { throw "The tag says $want but UsageWidget.ps1 says $have" }
+          [IO.File]::WriteAllText((Join-Path $PWD 'version.txt'), $want)
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" UsageWidget.ps1 install.ps1 version.txt --title "$TAG" --generate-notes
