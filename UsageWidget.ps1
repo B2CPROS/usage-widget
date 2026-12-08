@@ -1,5 +1,5 @@
 <#
-  Usage Widget: a small always-on-top window showing Claude, Codex and Gemini plan usage,
+  Usage Widget: a small always-on-top window showing Claude, Codex, Gemini and Grok plan usage,
   each window's reset time, and where the current burn rate will land by the reset.
 
   How it reads usage, and why it spends nothing:
@@ -10,14 +10,19 @@
   - Gemini: `agy usage --json`, Antigravity's own quota read (agy 1.5.22 on, 7 Dec 2026),
     with the Google sign-in agy keeps in Windows Credential Manager. Only on a PC where
     Antigravity's CLI is installed; elsewhere the widget shows no Gemini row.
+  - Grok:   GET https://cli-chat-proxy.grok.com/v1/billing?format=credits, the same read
+    Grok Build's /usage makes (its source, xai-org/grok-build, read 7 Dec 2026), with the
+    sign-in Grok Build keeps in ~/.grok/auth.json. Only where Grok Build is signed in.
+    Written without a Grok account to try it on.
   None is a model call: no tokens and no usage allowance are spent. One read of each
   every 5 minutes.
 
   Sign-ins: each read takes the access token from the tool's own sign-in file
-  (~/.claude/.credentials.json, ~/.codex/auth.json), fresh on every poll, and sends it
-  only to that tool's own host. The widget never refreshes a token (that would rotate the
-  refresh token under Claude Code or Codex and could sign them out), never writes either
-  file, and never logs or stores a token, email or account id. When a token has expired
+  (~/.claude/.credentials.json, ~/.codex/auth.json, ~/.grok/auth.json), fresh on every
+  poll, and sends it only to that tool's own host. The widget never refreshes a token (that
+  would rotate the refresh token under Claude Code, Codex or Grok Build and could sign them
+  out), never writes any of those files, and never logs or stores a token, email or
+  account id. Grok's token lasts about 6 hours, so an unused Grok shows expired sooner. When a token has expired
   the widget says so and keeps showing the last reading; using the tool once renews it.
 
   Pace: every reading is kept (percent and time, per window) in history.json. The burn
@@ -134,6 +139,7 @@ $script:FetchScript = {
     if ($m -eq 'NOSIGNIN') { return "Not signed in to $Tool here" }
     if ($m -eq 'EXPIRED') { return "Sign-in expired: use $Tool once to renew" }
     if ($m -like 'AGY:*') { return $m.Substring(4) }
+    if ($m -like 'GROK:*') { return $m.Substring(5) }
     $code = $null
     try { $code = [int]$Err.Exception.Response.StatusCode } catch {}
     if ($code -eq 401 -or $code -eq 403) { return "Sign-in refused ($code): use $Tool once to renew" }
@@ -258,7 +264,74 @@ $script:FetchScript = {
     if ([string]$_.Exception.Message -eq 'NOAGY') { $gemini = $null } else { $gemini.error = Get-Reason 'Antigravity' $_ }
   }
 
-  @{ at = $now; claude = $claude; codex = $codex; gemini = $gemini }
+  # Grok (7 Dec 2026): the read Grok Build's /usage makes (xai-org/grok-build,
+  # crates/codegen/xai-grok-shell/src/extensions/billing.rs, read 7 Dec 2026): GET
+  # cli-chat-proxy.grok.com/v1/billing?format=credits with the sign-in Grok Build keeps in
+  # auth.json ($GROK_AUTH_PATH, else $GROK_HOME\auth.json, else ~\.grok\auth.json), one
+  # entry a sign-in scope. One pool, weekly or monthly, shared by every Grok product (chat,
+  # Build, Imagine). Its token lasts about 6 hours and only Grok Build renews it, so an
+  # unused Grok shows "sign-in expired" over its last reading. The reply leaves out a
+  # percent of 0 (proto3 JSON drops zero values). Written without a Grok account to try it
+  # on: from Grok Build's source, and the three headers a menu bar tool that reads the
+  # same sends. No sign-in (or only an API key, which has no plan pool), no row.
+  $grok = @{ ok = $false; error = $null; plan = $null; windows = @(); extra = $null }
+  try {
+    $gp = $env:GROK_AUTH_PATH
+    if (-not $gp) {
+      $gh = $env:GROK_HOME
+      if (-not $gh) { $gh = Join-Path $env:USERPROFILE '.grok' }
+      $gp = Join-Path $gh 'auth.json'
+    }
+    if (-not (Test-Path $gp)) { throw 'NOGROK' }
+    $store = Get-Content $gp -Raw | ConvertFrom-Json
+    # The sign-in that lasts longest, if there are several (a team and a personal one).
+    $best = $null
+    foreach ($sp in @($store.PSObject.Properties)) {
+      $e = $sp.Value
+      if ($sp.Name -eq 'xai::api_key' -or -not $e -or -not $e.PSObject.Properties['key'] -or -not [string]$e.key) { continue }
+      $exp = $null
+      if ($e.expires_at) { try { $exp = ConvertTo-Epoch $e.expires_at } catch {} }
+      if (-not $best -or ($exp -and (-not $best.exp -or $exp -gt $best.exp))) { $best = @{ key = [string]$e.key; exp = $exp } }
+    }
+    $store = $null; $e = $null
+    if (-not $best) { throw 'NOGROK' }
+    if ($best.exp -and $best.exp -lt $now) { throw 'EXPIRED' }
+    $hdr = @{ Authorization = 'Bearer ' + $best.key; 'X-XAI-Token-Auth' = 'xai-grok-cli' }
+    $best = $null
+    $r = Invoke-RestMethod -Uri 'https://cli-chat-proxy.grok.com/v1/billing?format=credits' -Headers $hdr -UserAgent $ua -TimeoutSec 20
+    $hdr = $null
+    $c = $r.config
+    if (-not $c) { throw 'GROK:Grok sent no usage figures' }
+    $per = $c.currentPeriod
+    $endRaw = $c.billingPeriodEnd; $startRaw = $c.billingPeriodStart; $kind = ''
+    if ($per) { $endRaw = $per.end; $startRaw = $per.start; $kind = [string]$per.type }
+    if ($null -ne $c.creditUsagePercent) { $pct = [double]$c.creditUsagePercent }
+    elseif ($per) { $pct = 0.0 }
+    elseif ($c.monthlyLimit -and [double]$c.monthlyLimit.val -gt 0) { $pct = 100 * [double]$c.used.val / [double]$c.monthlyLimit.val }
+    else { throw 'GROK:Grok sent no usage figures' }
+    $reset = $null; $began = $null
+    if ($endRaw) { $reset = ConvertTo-Epoch $endRaw }
+    if ($startRaw) { $began = ConvertTo-Epoch $startRaw }
+    # The period's type says weekly or monthly; failing that, its length does.
+    $len = 604800
+    if ($kind -match 'MONTH') { $len = 2592000 }
+    elseif ($kind -notmatch 'WEEK' -and $reset -and $began -and $reset -gt $began) { $len = $reset - $began }
+    if ([math]::Abs($len - 604800) -lt 86400) { $len = 604800; $lab = 'Weekly'; $wk = 'grok:weekly' }
+    elseif ($len -ge 2332800) { $lab = 'Monthly'; $wk = 'grok:monthly' }
+    else { $lab = ('{0:0.#}-day' -f ($len / 86400)); $wk = "grok:$len" }
+    $w = @{ key = $wk; label = $lab; pct = [math]::Round($pct, 1); resetsAt = $reset; windowSec = $len }
+    if (-not $reset) { $w.idle = $true }
+    $grok.windows = @($w)
+    # On-demand spending past the plan, in US cents, once it is turned on.
+    $od = $null
+    if ($c.onDemandUsed) { $od = [double]$c.onDemandUsed.val }
+    if (($od -and $od -gt 0) -or ($c.onDemandCap -and [double]$c.onDemandCap.val -gt 0)) { $grok.extra = @{ amount = [double]$od / 100; currency = 'USD' } }
+    $grok.ok = $true
+  } catch {
+    if ([string]$_.Exception.Message -eq 'NOGROK') { $grok = $null } else { $grok.error = Get-Reason 'Grok Build' $_ }
+  }
+
+  @{ at = $now; claude = $claude; codex = $codex; gemini = $gemini; grok = $grok }
 }
 #endregion
 
@@ -519,7 +592,7 @@ function Write-JsonFile([string]$Path, $Obj) {
 
 # open: the providers whose model detail is shown, comma separated (7 Dec 2026).
 # latest, checkedAt: the newest release's version and when it was last read (7 Dec 2026).
-$script:State = @{ left = $null; top = $null; width = $null; height = $null; compact = $false; open = ''; claude = $null; codex = $null; gemini = $null; latest = ''; checkedAt = 0 }
+$script:State = @{ left = $null; top = $null; width = $null; height = $null; compact = $false; open = ''; claude = $null; codex = $null; gemini = $null; grok = $null; latest = ''; checkedAt = 0 }
 $saved = Read-JsonFile $script:StatePath
 if ($saved) { foreach ($k in @($script:State.Keys)) { if ($saved.PSObject.Properties[$k]) { $script:State[$k] = $saved.$k } } }
 
@@ -550,9 +623,10 @@ function Add-Sample([string]$Key, [int64]$At, [double]$Pct, [int64]$ResetsAt, [i
 }
 
 function Merge-Reading($Res) {
-  foreach ($name in 'claude', 'codex', 'gemini') {
+  foreach ($name in 'claude', 'codex', 'gemini', 'grok') {
     $p = $Res.$name
-    # Gemini only where Antigravity's CLI is installed: none there, no row.
+    # Gemini only where Antigravity's CLI is installed, Grok only where Grok Build is signed
+    # in: none there, no row.
     if (-not $p) { $script:State[$name] = $null; continue }
     if ($p.ok) {
       $script:State[$name] = @{ at = $Res.at; plan = $p.plan; windows = @($p.windows); extra = $p.extra; limitReached = $p.limitReached; error = $null }
@@ -718,11 +792,13 @@ function Measure-RowInfo($W, [int64]$Now) {
 #   last.<key>                the last reading counted, so nothing is counted twice
 #   since                     the first reading counted; days before it are not tracked
 # A rise between the last reading before a reset and the reset itself is not seen.
-$script:WeekKey = @{ claude = 'claude:weekly'; codex = 'codex:604800'; gemini = 'gemini:gemini-weekly' }
-$script:FiveKey = @{ claude = 'claude:session'; codex = 'codex:18000'; gemini = 'gemini:gemini-5h' }
-$script:Names = @{ claude = 'Claude'; codex = 'Codex'; gemini = 'Gemini' }
-# The providers shown: Gemini only once a reading has it (Antigravity's CLI installed).
-function Get-Shown { @('claude', 'codex') + @(if ($script:State.gemini) { 'gemini' }) }
+# Grok has no 5-hour window, and a monthly plan no weekly one: those keys stay empty.
+$script:WeekKey = @{ claude = 'claude:weekly'; codex = 'codex:604800'; gemini = 'gemini:gemini-weekly'; grok = 'grok:weekly' }
+$script:FiveKey = @{ claude = 'claude:session'; codex = 'codex:18000'; gemini = 'gemini:gemini-5h'; grok = 'grok:5h' }
+$script:Names = @{ claude = 'Claude'; codex = 'Codex'; gemini = 'Gemini'; grok = 'Grok' }
+# The providers shown: Gemini and Grok only once a reading has them (Antigravity's CLI
+# installed, Grok Build signed in).
+function Get-Shown { @('claude', 'codex') + @(foreach ($n in 'gemini', 'grok') { if ($script:State[$n]) { $n } }) }
 $script:Inv = [Globalization.CultureInfo]::InvariantCulture
 $script:Track = $null
 
@@ -876,7 +952,7 @@ function Get-Days([int]$Count) {
     $p = [string]$w.provider
     if ($w.key -eq $script:FiveKey[$p]) {
       $sd = Get-TrackDay ([int64]$w.r - [int64]$w.w)
-      if (-not $fives.ContainsKey($sd)) { $fives[$sd] = @{ claude = 0; codex = 0; gemini = 0 } }
+      if (-not $fives.ContainsKey($sd)) { $fives[$sd] = @{ claude = 0; codex = 0; gemini = 0; grok = 0 } }
       $fives[$sd][$p] = $fives[$sd][$p] + 1
     }
     if ($w.hit) {
@@ -890,11 +966,11 @@ function Get-Days([int]$Count) {
     $dt = $today.AddDays(-$i)
     $day = $dt.ToString('yyyy-MM-dd', $script:Inv)
     $f = $fives[$day]
-    if (-not $f) { $f = @{ claude = 0; codex = 0; gemini = 0 } }
+    if (-not $f) { $f = @{ claude = 0; codex = 0; gemini = 0; grok = 0 } }
     $h = @()
     if ($hits.ContainsKey($day)) { $h = @($hits[$day]) }
     @{ day = $day; date = $dt; isToday = ($i -eq 0); tracked = [bool]($sinceDay -and $day -ge $sinceDay); full = [bool]($sinceDay -and $day -gt $sinceDay -and $i -gt 0)
-      claude = (Get-Used $day $script:WeekKey.claude); codex = (Get-Used $day $script:WeekKey.codex); gemini = (Get-Used $day $script:WeekKey.gemini); fives = $f; hits = $h; extra = (Get-Used $day 'extra:claude') }
+      claude = (Get-Used $day $script:WeekKey.claude); codex = (Get-Used $day $script:WeekKey.codex); gemini = (Get-Used $day $script:WeekKey.gemini); grok = (Get-Used $day $script:WeekKey.grok); fives = $f; hits = $h; extra = (Get-Used $day 'extra:claude') }
   }
 }
 
@@ -950,6 +1026,7 @@ function Get-DayLine($D) {
   if (-not $D.tracked) { return 'not tracked yet' }
   $s = 'Claude ' + (Format-Points $D.claude) + $script:Dot + 'Codex ' + (Format-Points $D.codex)
   if ($script:State.gemini) { $s += $script:Dot + 'Gemini ' + (Format-Points $D.gemini) }
+  if ($script:State.grok) { $s += $script:Dot + 'Grok ' + (Format-Points $D.grok) }
   $n = [int]$D.fives.claude + [int]$D.fives.codex + [int]$D.fives.gemini
   if ($n) { $s += $script:Dot + $n + ' five-hour window'; if ($n -ne 1) { $s += 's' } }
   foreach ($h in $D.hits) { $s += $script:Dot + $script:Names[[string]$h.provider] + ' ' + $h.label + ' limit reached ' + ([DateTimeOffset]::FromUnixTimeSeconds([int64]$h.hit).LocalDateTime.ToString('h:mm tt')) }
@@ -1409,7 +1486,11 @@ $script:C = @{
   # Codex was #8AB4F8 until 4 Dec 2026: too light beside Claude's orange on this dark
   # ground for the summary's chart (the palette check's lightness band); #6A98E8 passes.
   # Gemini #3FAF8F (7 Dec 2026): passes the same check beside both, every pair.
-  Claude = '#D97757'; Codex = '#6A98E8'; Gemini = '#3FAF8F'; Warn = '#E8A33D'; Danger = '#F06A6A'; Error = '#FF9A8F'
+  # Grok #CC6FCF (7 Dec 2026): passes beside Gemini, its neighbour in the summary's chart,
+  # and clear of Warn and Danger. No fourth hue passes every pair: beside Codex it is
+  # close for red-green colour blindness (CVD delta E 5.1), so every Grok mark is named
+  # (each row's header, the chart's legend, the table view).
+  Claude = '#D97757'; Codex = '#6A98E8'; Gemini = '#3FAF8F'; Grok = '#CC6FCF'; Warn = '#E8A33D'; Danger = '#F06A6A'; Error = '#FF9A8F'
   Card = '#FF1F2023'; Link = '#9DBBF2'
 }
 # The taskbar badge: the most pressing window's percent on its level's colour.
@@ -1581,14 +1662,19 @@ function Add-Provider($Panel, [string]$Name, $P, [string]$Accent, [int64]$Now, [
   $chev.FontFamily = $script:IconFont
   $chev.BaselineAlignment = [Windows.BaselineAlignment]::Center
   $nt.Inlines.Add($chev)
-  if ($P -and $P.plan) { $nt.Inlines.Add((New-Run ('   ' + $P.plan) $script:C.Faint 11)) }
+  # The first part after the arrow is spaced off, the rest dotted: Grok has no plan name to
+  # lead with (7 Dec 2026).
+  $sep = '   '
+  if ($P -and $P.plan) { $nt.Inlines.Add((New-Run ($sep + $P.plan) $script:C.Faint 11)); $sep = $script:Dot }
   if ($P -and $P.extra -and -not $script:State.compact) {
-    $nt.Inlines.Add((New-Run ($script:Dot + ('{0:N2} {1} extra usage' -f [double]$P.extra.amount, $P.extra.currency)) $script:C.Faint 11))
+    $nt.Inlines.Add((New-Run ($sep + ('{0:N2} {1} extra usage' -f [double]$P.extra.amount, $P.extra.currency)) $script:C.Faint 11)); $sep = $script:Dot
   }
-  # Points of the weekly limit today took (tracking, 4 Dec 2026).
+  # Points of the weekly limit today took (tracking, 4 Dec 2026). Only with a weekly window:
+  # a monthly Grok plan has none to count against.
   $wk = $script:WeekKey[$Name.ToLower()]
-  if ($wk -and $script:Track -and $script:Track.since -and -not $script:State.compact) {
-    $nt.Inlines.Add((New-Run ($script:Dot + (Format-Points (Get-Used (Get-TrackDay $Now) $wk)) + ' of the week today') $script:C.Faint 11))
+  $hasWeek = $P -and @(@($P.windows) | Where-Object { $_.key -eq $wk }).Count
+  if ($wk -and $hasWeek -and $script:Track -and $script:Track.since -and -not $script:State.compact) {
+    $nt.Inlines.Add((New-Run ($sep + (Format-Points (Get-Used (Get-TrackDay $Now) $wk)) + ' of the week today') $script:C.Faint 11))
   }
   [void]$hit.Children.Add($nt)
   [void]$head.Children.Add($hit)
@@ -1658,6 +1744,8 @@ function Add-ModelDetail($Panel, [string]$Key, [string]$Accent, [int64]$Now) {
     & $newRow
     $msg = 'None logged on this PC in the last 7 days'
     if (-not $script:Models) { $msg = 'Reading this PC''s logs...' }
+    # Grok Build's logs are not read yet (7 Dec 2026): its row has the plan read only.
+    if ($Key -eq 'grok') { $msg = 'Not read for Grok yet' }
     & $add $msg 0 $script:C.Faint 'Normal' $false
     $line++
   }
@@ -1700,6 +1788,7 @@ $script:LogNames = @{
   claude = 'Claude Code''s session logs (.claude\projects)'
   codex = 'Codex''s session logs (.codex\sessions), and codex-run.ps1''s log of codex exec calls (.codex\b2c-usage.log) where there is one'
   gemini = 'Antigravity''s transcripts (.gemini\antigravity-cli\brain)'
+  grok = 'no logs (Grok Build''s are not read yet)'
 }
 
 # A glyph, or a percent on a coloured disc, drawn at 16 px (as 32 px, sharp on a scaled
@@ -1773,6 +1862,7 @@ function New-Card([int64]$Now) {
       }
       $short = $w.label
       if ($short -eq 'Weekly') { $short = 'week' }
+      if ($short -eq 'Monthly') { $short = 'month' }
       $lb = New-Text ($script:Names[$name] + ' ' + $short) 11.5 $script:C.Text
       $lb.VerticalAlignment = 'Center'
       [void]$g.Children.Add($lb)
@@ -1914,7 +2004,7 @@ function New-Dot([string]$Color) {
 # began have no columns rather than columns of 0.
 function New-DayChart($Days) {
   $top = 10.0
-  foreach ($d in $Days) { $top = [math]::Max($top, [math]::Max([math]::Max([double]$d.claude, [double]$d.codex), [double]$d.gemini)) }
+  foreach ($d in $Days) { foreach ($sn in 'claude', 'codex', 'gemini', 'grok') { $top = [math]::Max($top, [double]$d[$sn]) } }
   $top = [math]::Ceiling($top / 10) * 10
   $plotH = 110.0
   $g = New-Object Windows.Controls.Grid
@@ -1991,24 +2081,27 @@ function New-DayChart($Days) {
 function New-DayTable($Days) {
   $g = New-Object Windows.Controls.Grid
   $g.Margin = New-Thickness 0 6 0 0
-  foreach ($wd in 96, 62, 62, 62, 110, 0) {
+  # One column a provider shown (7 Dec 2026, with Grok): a fourth fixed one would be empty
+  # on most PCs.
+  $shown = @(Get-Shown)
+  foreach ($wd in @(96) + @($shown | ForEach-Object { 62 }) + @(110, 0)) {
     $cd = New-Object Windows.Controls.ColumnDefinition
     if ($wd) { $cd.Width = New-Object Windows.GridLength($wd) } else { $cd.Width = New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star) }
     $g.ColumnDefinitions.Add($cd)
   }
   $rows = New-Object System.Collections.ArrayList
-  [void]$rows.Add(@('Day', 'Claude', 'Codex', 'Gemini', '5-hour windows', 'Limits reached'))
+  [void]$rows.Add(@('Day') + @($shown | ForEach-Object { $script:Names[$_] }) + @('5-hour windows', 'Limits reached'))
   for ($i = $Days.Count - 1; $i -ge 0; $i--) {
     $d = $Days[$i]
-    if (-not $d.tracked) { [void]$rows.Add(@($d.date.ToString('ddd MMM d'), '-', '-', '-', '-', 'not tracked yet')); continue }
+    if (-not $d.tracked) { [void]$rows.Add(@($d.date.ToString('ddd MMM d')) + @($shown | ForEach-Object { '-' }) + @('-', 'not tracked yet')); continue }
     $hits = @($d.hits | ForEach-Object { $script:Names[[string]$_.provider] + ' ' + $_.label + ' ' + [DateTimeOffset]::FromUnixTimeSeconds([int64]$_.hit).LocalDateTime.ToString('h:mm tt') }) -join ', '
-    [void]$rows.Add(@($d.date.ToString('ddd MMM d'), (Format-Points $d.claude), (Format-Points $d.codex), (Format-Points $d.gemini), [string]([int]$d.fives.claude + [int]$d.fives.codex + [int]$d.fives.gemini), $hits))
+    [void]$rows.Add(@($d.date.ToString('ddd MMM d')) + @($shown | ForEach-Object { Format-Points $d[$_] }) + @([string]([int]$d.fives.claude + [int]$d.fives.codex + [int]$d.fives.gemini), $hits))
   }
   for ($r = 0; $r -lt $rows.Count; $r++) {
     $rd = New-Object Windows.Controls.RowDefinition
     $rd.Height = [Windows.GridLength]::Auto
     $g.RowDefinitions.Add($rd)
-    for ($c = 0; $c -lt 6; $c++) {
+    for ($c = 0; $c -lt $rows[$r].Count; $c++) {
       $color = $script:C.Text
       $weight = 'Normal'
       if ($r -eq 0) { $color = $script:C.Faint; $weight = 'SemiBold' }
@@ -2181,7 +2274,7 @@ function Update-View {
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $script:RowMemo = @{}
   try {
-    $times = @(@($script:State.claude, $script:State.codex, $script:State.gemini) | Where-Object { $_ -and $_.at } | ForEach-Object { [int64]$_.at })
+    $times = @(@($script:State.claude, $script:State.codex, $script:State.gemini, $script:State.grok) | Where-Object { $_ -and $_.at } | ForEach-Object { [int64]$_.at })
     if ($script:Pending) { $script:Status = 'reading...' }
     elseif ($times.Count) { $script:Status = Format-When ($times | Measure-Object -Maximum).Maximum }
     else { $script:Status = '' }
@@ -2190,6 +2283,7 @@ function Update-View {
     Add-Provider $script:Body 'Claude' $script:State.claude $script:C.Claude $now $true
     Add-Provider $script:Body 'Codex' $script:State.codex $script:C.Codex $now $false
     if ($script:State.gemini) { Add-Provider $script:Body 'Gemini' $script:State.gemini $script:C.Gemini $now $false }
+    if ($script:State.grok) { Add-Provider $script:Body 'Grok' $script:State.grok $script:C.Grok $now $false }
     Fit-Text
   } catch { Write-Log ('draw failed: {0}' -f $_.Exception.Message) }
   try { Update-Taskbar $now } catch { Write-Log ('taskbar: {0}' -f $_.Exception.Message) }
@@ -2427,7 +2521,7 @@ if ($Snapshot) {
   $base = $Snapshot -replace '\.png$', ''
   # Every provider open, as a click on each name shows it (x.open.png; nothing is saved).
   $keepOpen = $script:State.open
-  $script:State.open = 'claude,codex,gemini'
+  $script:State.open = 'claude,codex,gemini,grok'
   Update-View
   $stage.Measure((New-Object Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)))
   $stage.Arrange((New-Object Windows.Rect(0, 0, $stage.DesiredSize.Width, $stage.DesiredSize.Height)))

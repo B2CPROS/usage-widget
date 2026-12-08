@@ -1,6 +1,6 @@
 # Usage widget
 
-A small always-on-top Windows window showing your Claude, Codex and Gemini plan usage: each limit's percent used, when it resets, and where the current pace lands by the reset (red when it runs out early). It has a taskbar button whose hover card shows the same, a summary of today, the last 14 days and past weeks, and each model's tokens on this PC.
+A small always-on-top Windows window showing your Claude, Codex, Gemini and Grok plan usage: each limit's percent used, when it resets, and where the current pace lands by the reset (red when it runs out early). It has a taskbar button whose hover card shows the same, a summary of today, the last 14 days and past weeks, and each model's tokens on this PC.
 
 It is one PowerShell script for Windows PowerShell 5.1, which every Windows 10 and 11 PC has. Nothing else to install.
 
@@ -22,6 +22,7 @@ Once installed, the widget updates itself on a click. Once a day it reads the la
 - Claude Code signed in with a Claude account, for the Claude rows.
 - Codex signed in with ChatGPT (`codex login`), for the Codex rows.
 - Antigravity's CLI (`agy`) signed in, for the Gemini rows. Without it there is no Gemini row.
+- Grok Build (`grok`) signed in with your Grok account, for the Grok row. Without it there is no Grok row.
 
 ## What it reads and sends
 
@@ -30,14 +31,17 @@ Every 5 minutes it makes the same reads the tools' own screens make:
 - Claude: `GET https://api.anthropic.com/api/oauth/usage` (what `/usage` in Claude Code shows), with the sign-in Claude Code keeps in `%USERPROFILE%\.claude\.credentials.json`.
 - Codex: `GET https://chatgpt.com/backend-api/wham/usage` (what `/status` in Codex shows), with the sign-in Codex keeps in `%USERPROFILE%\.codex\auth.json`.
 - Gemini: `agy usage --json`, Antigravity's own quota read, with the sign-in agy keeps in Windows Credential Manager.
+- Grok: `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` (what `/usage` in Grok Build shows), with the sign-in Grok Build keeps in `%USERPROFILE%\.grok\auth.json` (or `GROK_HOME` or `GROK_AUTH_PATH` if set). Grok has one pool, weekly or monthly, shared by chat, Build and its other products, so the row is that pool.
 
-None is a model call, so it spends no tokens and no usage allowance. Each sign-in is read fresh on every poll and sent only to its own vendor. The widget never renews, writes, logs or stores a sign-in, an email or an account id. When a sign-in has expired it says so and keeps the last reading; using the tool once renews it.
+None is a model call, so it spends no tokens and no usage allowance. Each sign-in is read fresh on every poll and sent only to its own vendor. The widget never renews, writes, logs or stores a sign-in, an email or an account id. When a sign-in has expired it says so and keeps the last reading; using the tool once renews it. Grok's sign-in lasts about 6 hours, so when Grok Build has not been used for a while its row shows the last reading marked as expired.
+
+The Grok row was built from Grok Build's published source and checked against sample replies, without a Grok account to try it on. If it shows an error on yours, please open an issue with the error line.
 
 These are the tools' own endpoints, not published APIs, so an update to a tool can change them. The widget then shows an error line until it is updated.
 
 The update check is the one other request: once a day, `version.txt` from this repo's latest release on github.com. It sends nothing about the PC or its accounts.
 
-The tokens by model come from each tool's own logs on this PC, never from a vendor: Claude Code's session logs (`%USERPROFILE%\.claude\projects`), Codex's (`%USERPROFILE%\.codex\sessions`) and Antigravity's transcripts (`%USERPROFILE%\.gemini\antigravity-cli\brain`). Tokens are new input plus output, cache reads left out. The first scan reads the last 60 days and can take a few minutes; after that each scan reads only what is new.
+The tokens by model come from each tool's own logs on this PC, never from a vendor: Claude Code's session logs (`%USERPROFILE%\.claude\projects`), Codex's (`%USERPROFILE%\.codex\sessions`) and Antigravity's transcripts (`%USERPROFILE%\.gemini\antigravity-cli\brain`). Grok Build's logs are not read yet, so Grok has no tokens by model. Tokens are new input plus output, cache reads left out. The first scan reads the last 60 days and can take a few minutes; after that each scan reads only what is new.
 
 ## Use
 
