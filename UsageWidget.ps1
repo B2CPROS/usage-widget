@@ -100,7 +100,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # The release this copy is. A release's tag must match it (the release workflow checks).
-$script:Version = '1.0.3'
+$script:Version = '1.0.4'
 $script:UpdateFrom = 'https://github.com/B2CPROS/usage-widget/releases/latest/download'
 if ($env:USAGE_WIDGET_FROM) { $script:UpdateFrom = $env:USAGE_WIDGET_FROM.TrimEnd('/') }
 $script:Self = $PSCommandPath
@@ -410,8 +410,9 @@ $script:ModelScan = {
     Add-To $F $key $n
     $F.last = @{ id = $id; key = $key; n = $n }
   }
-  # Codex: the model from the turn's context line, then one usage record a response.
-  # Its input counts the cached part too, so that is taken off.
+  # Codex: one usage record a response, which names the model that answered (since Codex
+  # 0.177; else the model of the turn's context line before it). Its input counts the
+  # cached part too, so that is taken off.
   function Use-Codex($F, [string]$L) {
     if ($L.IndexOf('"type":"turn_context"', $ord) -ge 0) { $m = Get-Str $L 'model'; if ($m) { $F.model = $m }; return }
     $when = Get-When (Get-Str $L 'timestamp')
@@ -420,7 +421,8 @@ $script:ModelScan = {
     if ($u -lt 0) { return }
     $seg = $L.Substring($u, [math]::Min(400, $L.Length - $u))
     $n = (Get-Num $seg 'input_tokens') - (Get-Num $seg 'cached_input_tokens') + (Get-Num $seg 'output_tokens')
-    $model = [string]$F.model
+    $model = Get-Str $L.Substring(0, $u) 'model'
+    if (-not $model) { $model = [string]$F.model }
     if (-not $model) { $model = 'Codex' }
     Add-To $F (Get-Key $when $model) ([math]::Max(0, $n))
   }
@@ -474,7 +476,11 @@ $script:ModelScan = {
   # gpt-6.2-sol and gpt-6.2-astra on the new model. A scan runs every few minutes, so the
   # profile it reads is still the one the call ran on. A call logged at over 50 million tokens is a
   # misread count, not a call: on 1 Dec 2026 the log took a ten-digit number from Codex's answer.
-  function Read-CodexLog($Frozen) {
+  # Since 11 Dec 2026 codex-run's calls are not --ephemeral and its line names the call's
+  # session: such a line is skipped while that session's file is counted, or the call would
+  # count twice (its file and its line gave the same totals: 16,729, 37,069 and 26,174 on the
+  # first three). A line whose file is gone (archived, or past the 60 days) still counts.
+  function Read-CodexLog($Frozen, $Sessions) {
     $log = Join-Path $env:USERPROFILE '.codex\b2c-usage.log'
     if (-not (Test-Path $log)) { return $null }
     $map = @{}; $def = ''; $sec = ''
@@ -502,6 +508,8 @@ $script:ModelScan = {
       if (-not $tm.Success) { continue }
       $n = [int64]($tm.Groups[1].Value -replace ',', '')
       if ($n -gt 50000000) { continue }
+      $sm = [regex]::Match($ln, '\tsession ([0-9A-Fa-f-]{36})')
+      if ($sm.Success -and $Sessions -and $Sessions[$sm.Groups[1].Value.ToLower()]) { continue }
       $who = $c[1].Trim()
       $sp = $who.IndexOf(' ')
       if ($sp -gt 0) { $model = $who.Substring($sp + 1) -replace '@.*$', '' }
@@ -561,7 +569,13 @@ $script:ModelScan = {
   $totals = @{ claude = @{}; codex = @{}; gemini = @{} }
   $keep = @{}
   $logF = $null
-  try { $logF = Read-CodexLog $frozen } catch { $bad++ }
+  # The Codex sessions counted this scan, by the id that ends each file's name.
+  $sessions = @{}
+  foreach ($path in $seen.Keys) {
+    $im = [regex]::Match($path, '([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\.jsonl$')
+    if ($im.Success -and $files[$path].p -eq 'codex') { $sessions[$im.Groups[1].Value.ToLower()] = $true }
+  }
+  try { $logF = Read-CodexLog $frozen $sessions } catch { $bad++ }
   $all = @($files.GetEnumerator() | ForEach-Object { @{ path = $_.Key; f = $_.Value } })
   if ($logF) { $all += @{ path = ''; f = $logF } }
   foreach ($e in $all) {
@@ -1794,7 +1808,10 @@ function Add-Provider($Panel, [string]$Name, $P, [string]$Accent, [int64]$Now, [
   }
   if ($P.limitReached) { [void]$Panel.Children.Add((New-Text 'Limit reached' 11 $script:C.Danger)) }
   foreach ($w in @($P.windows)) {
-    if ($w.scoped -and [double]$w.pct -le 0 -and -not $open) { continue }
+    # A per-model window shows when used, or with its provider open; Antigravity's
+    # Claude/GPT allowance only when used, even open (Gord, 11 Dec 2026, of those rows at 0%:
+    # "why is claude listed under codex").
+    if ($w.scoped -and [double]$w.pct -le 0 -and (-not $open -or [string]$w.pool -eq 'antigravity-3p')) { continue }
     Add-Row $Panel $w $Accent $Now $stale
   }
   if ($open) { Add-ModelDetail $Panel $key $Accent $Now }
