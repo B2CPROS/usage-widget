@@ -49,7 +49,8 @@
   14 days as a chart or a table, the average day, and the weeks already over.
 
   By model (7 Dec 2026): click a provider's name to open its detail: each model's tokens
-  today and over the last 7 days, read from that tool's own logs on this PC (the region
+  today and since its weekly limit reset (a click on that heading shows the last 7 days
+  instead, 12 Dec 2026), read from that tool's own logs on this PC (the region
   Usage by model says which), and the model limits still at 0%. Click again to close it.
   The box grows to show it at the same text size. The scan runs in a runspace of its own
   and keeps its place and sums in models.json, so after the first (about 3 minutes for 589
@@ -100,7 +101,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # The release this copy is. A release's tag must match it (the release workflow checks).
-$script:Version = '1.0.4'
+$script:Version = '1.0.5'
 $script:UpdateFrom = 'https://github.com/B2CPROS/usage-widget/releases/latest/download'
 if ($env:USAGE_WIDGET_FROM) { $script:UpdateFrom = $env:USAGE_WIDGET_FROM.TrimEnd('/') }
 $script:Self = $PSCommandPath
@@ -390,7 +391,10 @@ $script:ModelScan = {
   # A line dated before its file was made was copied there (a forked or resumed session);
   # the file it came from counted it.
   function Test-Copied($F, $When) { $When.ToUnixTimeSeconds() -lt ([int64]$F.born - 120) }
-  function Get-Key($When, [string]$Model) { $When.ToLocalTime().ToString('yyyy-MM-dd', $inv) + '|' + $Model }
+  # Sums by the hour, in UTC (12 Dec 2026), so a limit's window can be cut where it began:
+  # by the day, the 7.1M Codex used on 11 Dec before its 10:01 PM reset could not be told
+  # from what came after. Days are made from the hours for the totals.
+  function Get-Key($When, [string]$Model) { $When.UtcDateTime.ToString('yyyy-MM-ddTHH', $inv) + '|' + $Model }
   function Add-To($F, [string]$Key, [int64]$N) { $F.sums[$Key] = [int64]$F.sums[$Key] + $N }
 
   # Claude Code writes a reply over several lines, one a content block, each with the
@@ -504,6 +508,8 @@ $script:ModelScan = {
       if ($c.Count -lt 6 -or $c[0].Length -lt 10) { continue }
       $day = $c[0].Substring(0, 10)
       if ($day -lt $cutKey) { continue }
+      $lt = [DateTime]::MinValue
+      if (-not [DateTime]::TryParseExact($c[0].Trim(), 'yyyy-MM-dd HH:mm', $inv, [Globalization.DateTimeStyles]::None, [ref]$lt)) { continue }
       $tm = [regex]::Match($ln, 'tokens ([\d,]+)')
       if (-not $tm.Success) { continue }
       $n = [int64]($tm.Groups[1].Value -replace ',', '')
@@ -519,7 +525,7 @@ $script:ModelScan = {
         if (-not $model) { $model = $map[$who]; if (-not $model) { $model = $def }; if (-not $model) { $model = $who } }
         $F.frozen[$lk] = $model
       }
-      Add-To $F ($day + '|' + $model) $n
+      Add-To $F ($lt.ToUniversalTime().ToString('yyyy-MM-ddTHH', $inv) + '|' + $model) $n
     }
     $F
   }
@@ -528,7 +534,7 @@ $script:ModelScan = {
   $old = $null
   if (Test-Path $cachePath) {
     try { $old = Get-Content $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
-    if ($old -and $old.v -eq 1 -and $old.files) {
+    if ($old -and $old.v -eq 2 -and $old.files) {
       foreach ($p in $old.files.PSObject.Properties) {
         $f = ConvertTo-Map $p.Value
         $f.sums = ConvertTo-Map $f.sums
@@ -539,7 +545,7 @@ $script:ModelScan = {
   }
 
   $frozen = @{}
-  if ($old -and $old.v -eq 1 -and $old.logModels) { $frozen = ConvertTo-Map $old.logModels }
+  if ($old -and $old.logModels) { $frozen = ConvertTo-Map $old.logModels }
 
   $roots = @(
     @{ p = 'claude'; dir = (Join-Path $env:USERPROFILE '.claude\projects'); filter = '*.jsonl' },
@@ -567,6 +573,11 @@ $script:ModelScan = {
   # Totals by provider, day and model; sums older than the 60 days, and files gone with
   # nothing left in them, are dropped.
   $totals = @{ claude = @{}; codex = @{}; gemini = @{} }
+  # The hours too, for the last 32 days: where a weekly or monthly window began.
+  $hours = @{ claude = @{}; codex = @{}; gemini = @{} }
+  $hourCut = [DateTime]::UtcNow.AddDays(-32).ToString('yyyy-MM-ddTHH', $inv)
+  $dayOf = @{}
+  $utc = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
   $keep = @{}
   $logF = $null
   # The Codex sessions counted this scan, by the id that ends each file's name.
@@ -587,15 +598,24 @@ $script:ModelScan = {
     }
     foreach ($k in $F.sums.Keys) {
       $i = $k.IndexOf('|')
-      $day = $k.Substring(0, $i)
+      $hk = $k.Substring(0, $i)
+      $m = $k.Substring($i + 1)
+      $v = [int64]$F.sums[$k]
+      $day = $dayOf[$hk]
+      if (-not $day) { $day = [DateTime]::ParseExact($hk, 'yyyy-MM-ddTHH', $inv, $utc).ToLocalTime().ToString('yyyy-MM-dd', $inv); $dayOf[$hk] = $day }
       $pt = $totals[[string]$F.p]
       if (-not $pt.ContainsKey($day)) { $pt[$day] = @{} }
-      $pt[$day][$k.Substring($i + 1)] = [int64]$pt[$day][$k.Substring($i + 1)] + [int64]$F.sums[$k]
+      $pt[$day][$m] = [int64]$pt[$day][$m] + $v
+      if ($hk -ge $hourCut) {
+        $ph = $hours[[string]$F.p]
+        if (-not $ph.ContainsKey($hk)) { $ph[$hk] = @{} }
+        $ph[$hk][$m] = [int64]$ph[$hk][$m] + $v
+      }
     }
   }
   $at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $secs = [math]::Round(([DateTime]::UtcNow - $t0).TotalSeconds, 1)
-  $out = @{ v = 1; at = $at; secs = $secs; bad = $bad; totals = $totals; files = $keep }
+  $out = @{ v = 2; at = $at; secs = $secs; bad = $bad; totals = $totals; hours = $hours; files = $keep }
   # A failed log read keeps the models already fixed, rather than losing them.
   if ($logF) { $out.logModels = $logF.frozen } elseif ($frozen.Count) { $out.logModels = $frozen }
   $tmp = "$cachePath.tmp"
@@ -628,7 +648,7 @@ function Write-JsonFile([string]$Path, $Obj) {
 
 # open: the providers whose model detail is shown, comma separated (7 Dec 2026).
 # latest, checkedAt: the newest release's version and when it was last read (7 Dec 2026).
-$script:State = @{ left = $null; top = $null; width = $null; height = $null; compact = $false; open = ''; claude = $null; codex = $null; gemini = $null; grok = $null; latest = ''; checkedAt = 0 }
+$script:State = @{ left = $null; top = $null; width = $null; height = $null; compact = $false; open = ''; modelSpan = ''; claude = $null; codex = $null; gemini = $null; grok = $null; latest = ''; checkedAt = 0 }
 $saved = Read-JsonFile $script:StatePath
 if ($saved) { foreach ($k in @($script:State.Keys)) { if ($saved.PSObject.Properties[$k]) { $script:State[$k] = $saved.$k } } }
 
@@ -1227,7 +1247,34 @@ function Get-ModelName([string]$Id) {
   $Id
 }
 
-# Each model's tokens today and over the last 7 days (today and the 6 before), most first.
+# The second column of tokens by model: since the provider's weekly limit last reset (Gord,
+# 12 Dec 2026: "this week total should be since reset or an option for the last 7 days, as
+# it a little confusi[ng] 100% left and 70 millon tokens uesed"), or the last 7 days, a click
+# on its heading away (state.modelSpan '7d'). Since reset needs the scan's hours (models.json
+# v2) and a window of a day or more with a reset time; else the 7 days. Cut by the hour: the
+# hour the window began is counted whole.
+function Get-ModelSpan([string]$Provider) {
+  if ([string]$script:State.modelSpan -eq '7d') { return $null }
+  if (-not $script:Models -or -not $script:Models.hours) { return $null }
+  $p = $script:State[$Provider]
+  if (-not $p) { return $null }
+  $best = $null
+  foreach ($w in @($p.windows)) {
+    if ($w.scoped -or -not $w.resetsAt -or [int64]$w.windowSec -lt 86400) { continue }
+    if (-not $best -or [int64]$w.windowSec -gt [int64]$best.windowSec) { $best = $w }
+  }
+  if (-not $best) { return $null }
+  $start = [int64]$best.resetsAt - [int64]$best.windowSec
+  @{ start = $start; hour = [DateTimeOffset]::FromUnixTimeSeconds($start).UtcDateTime.ToString('yyyy-MM-ddTHH', $script:Inv); label = [string]$best.label }
+}
+
+function Switch-ModelSpan {
+  if ([string]$script:State.modelSpan -eq '7d') { $script:State.modelSpan = 'reset' } else { $script:State.modelSpan = '7d' }
+  Resize-ToContent
+}
+
+# Each model's tokens today and since the weekly reset, or over the last 7 days (today and
+# the 6 before): the second column is .week either way. Most first.
 function Get-ModelRows([string]$Provider, [int64]$Now) {
   if (-not $script:Models -or -not $script:Models.totals) { return @() }
   $pt = $script:Models.totals.$Provider
@@ -1243,13 +1290,31 @@ function Get-ModelRows([string]$Provider, [int64]$Now) {
       if ($d.Name -eq $today) { $rows[$m.Name].today = [int64]$rows[$m.Name].today + [int64]$m.Value }
     }
   }
-  @($rows.Values | Sort-Object { - [double]$_.week })
+  $span = Get-ModelSpan $Provider
+  if ($span) {
+    foreach ($r in $rows.Values) { $r.week = [int64]0 }
+    $ph = $script:Models.hours.$Provider
+    if ($ph) {
+      foreach ($h in $ph.PSObject.Properties) {
+        if ($h.Name -lt $span.hour) { continue }
+        foreach ($m in $h.Value.PSObject.Properties) {
+          if (-not $rows.ContainsKey($m.Name)) { $rows[$m.Name] = @{ model = $m.Name; today = [int64]0; week = [int64]0 } }
+          $rows[$m.Name].week = [int64]$rows[$m.Name].week + [int64]$m.Value
+        }
+      }
+    }
+  }
+  @($rows.Values | Where-Object { [int64]$_.today -gt 0 -or [int64]$_.week -gt 0 } | Sort-Object { - [double]$_.week }, { - [double]$_.today })
 }
+
+# The second column's words: 'since reset' or 'in 7 days'.
+function Get-SpanWords([string]$Provider) { if (Get-ModelSpan $Provider) { 'since reset' } else { 'in 7 days' } }
 
 function Get-ModelLines([string]$Provider, [int64]$Now, [string]$Indent) {
   $rows = @(Get-ModelRows $Provider $Now)
   if (-not $rows.Count) { return @() }
-  @(foreach ($r in $rows) { ('{0}{1,-24} {2,8} today {3,8} in 7 days' -f $Indent, (Get-ModelName $r.model), (Format-Tokens $r.today), (Format-Tokens $r.week)) })
+  $words = Get-SpanWords $Provider
+  @(foreach ($r in $rows) { ('{0}{1,-24} {2,8} today {3,8} {4}' -f $Indent, (Get-ModelName $r.model), (Format-Tokens $r.today), (Format-Tokens $r.week), $words) })
 }
 
 # The summary's text gains a By model part: tokens this PC sent each model.
@@ -1766,7 +1831,7 @@ function Add-Provider($Panel, [string]$Name, $P, [string]$Accent, [int64]$Now, [
   $hit.Background = [Windows.Media.Brushes]::Transparent
   $hit.Cursor = [Windows.Input.Cursors]::Hand
   $hit.Tag = $key
-  if ($open) { $hit.ToolTip = 'Click to close the detail' } else { $hit.ToolTip = 'Click for usage by model: tokens today and over the last 7 days on this PC' }
+  if ($open) { $hit.ToolTip = 'Click to close the detail' } else { $hit.ToolTip = 'Click for usage by model: tokens today and since the weekly reset on this PC' }
   $hit.Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; try { Set-Open ([string]$s.Tag) } catch { Write-Log ('open: {0}' -f $_.Exception.Message) } })
   $dot = New-Object Windows.Shapes.Ellipse
   $dot.Width = 7; $dot.Height = 7; $dot.Fill = Get-Brush $Accent
@@ -1822,7 +1887,8 @@ function Add-Provider($Panel, [string]$Name, $P, [string]$Accent, [int64]$Now, [
 function Add-ModelDetail($Panel, [string]$Key, [string]$Accent, [int64]$Now) {
   # Kept and put back while the logs read and the day are the same: made again on every
   # 30-second redraw, three of them took half a second of the widget's only thread.
-  $sig = [string]$Key + '|' + [string]$Accent + '|' + (Get-TrackDay $Now) + '|' + [bool]$script:Models + '|' + $(if ($script:Models) { [string]$script:Models.at })
+  $span = Get-ModelSpan $Key
+  $sig = [string]$Key + '|' + [string]$Accent + '|' + (Get-TrackDay $Now) + '|' + [bool]$script:Models + '|' + $(if ($script:Models) { [string]$script:Models.at }) + '|' + [string]$script:State.modelSpan + '|' + $(if ($span) { $span.hour })
   $kept = $script:DetailKept[$Key]
   if ($kept -and $kept.sig -eq $sig) {
     if ($kept.el.Parent) { $kept.el.Parent.Children.Remove($kept.el) }
@@ -1857,11 +1923,20 @@ function Add-ModelDetail($Panel, [string]$Key, [string]$Accent, [int64]$Now) {
   & $newRow
   & $add 'Tokens by model' 0 $script:C.Faint 'Normal' $false
   & $add 'today' 1 $script:C.Faint 'Normal' $true
-  & $add '7 days' 2 $script:C.Faint 'Normal' $true
+  & $add $(if ($span) { 'since reset' } else { '7 days' }) 2 $script:C.Faint 'Normal' $true
+  # The heading switches the column, since reset or the last 7 days, for every provider.
+  $hd = $box.Children[$box.Children.Count - 1]
+  $hd.Cursor = [Windows.Input.Cursors]::Hand
+  $hd.Background = [Windows.Media.Brushes]::Transparent
+  if ($span) { $hd.ToolTip = ('Tokens since the {0} limit reset, {1} (from that hour). Click for the last 7 days.' -f ([string]$span.label).ToLower(), (Format-Due $span.start)) }
+  elseif ([string]$script:State.modelSpan -eq '7d') { $hd.ToolTip = 'Tokens over the last 7 days, today and the 6 before. Click for since the weekly reset.' }
+  else { $hd.ToolTip = 'Tokens over the last 7 days: since the reset shows once this PC''s logs are read by the hour and the limit has a reset time.' }
+  $hd.Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; try { Switch-ModelSpan } catch { Write-Log ('span: {0}' -f $_.Exception.Message) } })
   $line++
   if (-not $rows.Count) {
     & $newRow
     $msg = 'None logged on this PC in the last 7 days'
+    if ($span) { $msg = 'None logged on this PC since the reset' }
     if (-not $script:Models) { $msg = 'Reading this PC''s logs...' }
     # Grok Build's logs are not read yet (7 Dec 2026): its row has the plan read only.
     if ($Key -eq 'grok') { $msg = 'Not read for Grok yet' }
@@ -1883,7 +1958,7 @@ function Add-ModelDetail($Panel, [string]$Key, [string]$Accent, [int64]$Now) {
     $bar = New-Bar $share $null $Accent
     $bar.Height = 3
     $bar.Margin = New-Thickness 0 1 0 2
-    $bar.ToolTip = ('{0}: {1:0}% of {2} tokens in 7 days' -f $name, $share, (Format-Tokens $sumWeek))
+    $bar.ToolTip = ('{0}: {1:0}% of {2} tokens {3}' -f $name, $share, (Format-Tokens $sumWeek), $(if ($span) { 'since reset' } else { 'in 7 days' }))
     [Windows.Controls.Grid]::SetRow($bar, $line)
     [Windows.Controls.Grid]::SetColumnSpan($bar, 3)
     [void]$box.Children.Add($bar)
@@ -2273,12 +2348,16 @@ function Fill-Summary {
       }
     }
     if ($p.extra) { [void](Add-SumText $b ('Extra usage spent: {0:N2} {1}' -f [double]$p.extra.amount, $p.extra.currency) $script:C.Sub 12 'Normal' 1 13) }
-    # By model (7 Dec 2026): tokens this PC used, today and over the last 7 days.
+    # By model (7 Dec 2026): tokens this PC used, today and since the weekly reset (or the
+    # last 7 days, as the widget's heading is set).
+    $words = Get-SpanWords $name
     foreach ($r in @(Get-ModelRows $name $now)) {
       $t = Add-SumText $b (Get-ModelName $r.model) $script:C.Text 12 'Normal' 2 13
       $td = 'none today'
       if ([int64]$r.today -gt 0) { $td = (Format-Tokens $r.today) + ' tokens today' }
-      $t.Inlines.Add((New-Run ('   ' + $td + $script:Dot + (Format-Tokens $r.week) + ' in 7 days') $script:C.Sub 12))
+      $wk = (Format-Tokens $r.week) + ' ' + $words
+      if ([int64]$r.week -le 0) { $wk = 'none ' + $words }
+      $t.Inlines.Add((New-Run ('   ' + $td + $script:Dot + $wk) $script:C.Sub 12))
     }
   }
 
