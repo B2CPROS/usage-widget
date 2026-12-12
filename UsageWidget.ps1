@@ -100,7 +100,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # The release this copy is. A release's tag must match it (the release workflow checks).
-$script:Version = '1.0.2'
+$script:Version = '1.0.3'
 $script:UpdateFrom = 'https://github.com/B2CPROS/usage-widget/releases/latest/download'
 if ($env:USAGE_WIDGET_FROM) { $script:UpdateFrom = $env:USAGE_WIDGET_FROM.TrimEnd('/') }
 $script:Self = $PSCommandPath
@@ -225,7 +225,10 @@ $script:FetchScript = {
   # Gemini (7 Dec 2026): run as a process with a time limit, since Windows PowerShell 5.1
   # turns a native command's stderr into errors under Stop. agy reports what is left of
   # each allowance; the widget shows what is used, like the other two. The Claude and GPT
-  # models Antigravity also offers have their own allowance, shown once used.
+  # models Antigravity also offers (Claude Opus 5.5 and Sonnet 5.5 on 11 Dec 2026) draw on an
+  # allowance of their own within the AI Pro plan, apart from Gemini's and from the Claude
+  # plan above: named "Claude/GPT in Antigravity" so it is not read as the Claude plan (Gord,
+  # 11 Dec 2026: "why is claude listed under gemini"). Each group is its own pool (Set-Held).
   $gemini = @{ ok = $false; error = $null; plan = 'AI Pro'; windows = @() }
   try {
     $agy = $null
@@ -255,12 +258,15 @@ $script:FetchScript = {
       foreach ($b in @($g.buckets)) {
         $len = 604800; $lab = 'Weekly'
         if ([string]$b.window -eq '5h') { $len = 18000; $lab = '5-hour' }
-        if ($third) { $lab = 'Claude/GPT ' + $lab.ToLower() }
+        if ($third) { $lab = 'Claude/GPT in Antigravity ' + $lab.ToLower() }
         $reset = $null
         try { $reset = ConvertTo-Epoch $b.reset_time } catch {}
         $w = @{ key = 'gemini:' + [string]$b.id; label = $lab; pct = [math]::Round((1 - [double]$b.remaining_fraction) * 100, 1); resetsAt = $reset; windowSec = $len }
         if (-not $reset -or $reset -le 0) { $w.resetsAt = $null; $w.idle = $true }
-        if ($third) { $w.scoped = $true }
+        $w.pool = 'antigravity-gemini'
+        if ($third) { $w.scoped = $true; $w.pool = 'antigravity-3p' }
+        # agy's own word that a limit does not apply now: its 5-hour while the weekly is spent.
+        if ($b.disabled) { $w.disabled = $true }
         [void]$wins.Add($w)
       }
     }
@@ -638,6 +644,45 @@ function Add-Sample([string]$Key, [int64]$At, [double]$Pct, [int64]$ResetsAt, [i
   $script:Hist[$Key] = $keep
 }
 
+# A window is held while a longer limit it sits inside is spent: nothing of it can be used
+# then, whatever it reads, and it is back when that limit resets (Gord, 11 Dec 2026: "if i
+# have 0 % remaining on my weekly do i really still have a 100% left on the 5hr"; agy itself
+# said the 5-hour limit "does not currently apply"). A window holds another of its provider
+# when it is at 100%, at least as long, in the same pool, and covers it: a provider-wide
+# window covers its per-model ones (Claude's weekly covers Weekly . Fable), a per-model one
+# covers only its own pool's (Antigravity's Claude/GPT weekly its 5-hour), never the
+# provider's other windows.
+function Set-Held($Windows) {
+  $ws = @($Windows)
+  foreach ($v in $ws) {
+    $v.heldBy = $null; $v.heldUntil = $null
+    if ([double]$v.pct -ge 100) { continue }
+    $by = $null
+    foreach ($w in $ws) {
+      if ([object]::ReferenceEquals($w, $v) -or [double]$w.pct -lt 100 -or -not $w.resetsAt) { continue }
+      if ([int64]$v.windowSec -gt [int64]$w.windowSec -or [string]$v.pool -ne [string]$w.pool) { continue }
+      if ($w.scoped -and -not ($v.scoped -and [string]$w.pool)) { continue }
+      if (-not $by -or [int64]$w.resetsAt -gt [int64]$by.resetsAt) { $by = $w }
+    }
+    if (-not $by -and $v.disabled) {
+      foreach ($w in $ws) {
+        if ([object]::ReferenceEquals($w, $v) -or -not $w.resetsAt -or [string]$v.pool -ne [string]$w.pool) { continue }
+        if ([int64]$w.windowSec -gt [int64]$v.windowSec -and (-not $by -or [int64]$w.windowSec -gt [int64]$by.windowSec)) { $by = $w }
+      }
+    }
+    if ($by) { $v.heldBy = [string]$by.label; $v.heldUntil = [int64]$by.resetsAt }
+  }
+}
+
+# What is left of a window in words, for the summaries: all of it when not started, none
+# while it is held.
+function Get-LeftText($W, $I, [switch]$Long) {
+  if ($I.held) { return '0% left (' + $I.paceShort + ')' }
+  $ul = Get-UsedLeft $(if ($W.idle) { 0 } else { $I.pct })
+  if ($Long) { return ('{0}% left, {1}% used' -f $ul.left, $ul.used) }
+  '{0}% left' -f $ul.left
+}
+
 function Merge-Reading($Res) {
   foreach ($name in 'claude', 'codex', 'gemini', 'grok') {
     $p = $Res.$name
@@ -647,6 +692,7 @@ function Merge-Reading($Res) {
     # in: none there, no row.
     if (-not $p) { $script:State[$name] = $null; continue }
     if ($p.ok) {
+      Set-Held $p.windows
       $script:State[$name] = @{ at = $Res.at; plan = $p.plan; windows = @($p.windows); extra = $p.extra; limitReached = $p.limitReached; error = $null }
       foreach ($w in @($p.windows)) {
         if ($w.resetsAt) {
@@ -755,7 +801,7 @@ $script:RowMemo = $null
 function Get-RowInfo($W, [int64]$Now) {
   $memo = $script:RowMemo
   if ($null -eq $memo) { return (Measure-RowInfo $W $Now) }
-  $mk = [string]$W.key + '|' + $Now + '|' + [string]$W.pct + '|' + [string]$W.resetsAt + '|' + [string]$W.idle
+  $mk = [string]$W.key + '|' + $Now + '|' + [string]$W.pct + '|' + [string]$W.resetsAt + '|' + [string]$W.idle + '|' + [string]$W.heldBy + '|' + [string]$W.heldUntil
   if ($memo.ContainsKey($mk)) { return $memo[$mk] }
   $info = Measure-RowInfo $W $Now
   $memo[$mk] = $info
@@ -769,6 +815,26 @@ function Measure-RowInfo($W, [int64]$Now) {
   $arrow = ' ' + [char]0x2192 + ' '
   # outShort: when it runs out, for the hover card ('' while it lasts to the reset).
   $info = @{ pct = $pct; level = 'ok'; projected = $null; reset = ''; pace = ''; resetShort = ''; paceShort = ''; outShort = ''; stale = $false }
+  # Held (Set-Held): nothing left until the limit that holds it resets. Before the idle
+  # check, since a held 5-hour reads as not started.
+  if ($W.heldBy) {
+    $hb = [string]$W.heldBy
+    if ($hb -ceq 'Weekly' -or $hb -ceq 'Monthly') { $hb = $hb.ToLower() }
+    $hu = [int64]$W.heldUntil
+    $info.held = $true; $info.level = 'danger'
+    $info.pace = 'Nothing left to use: the ' + $hb + ' limit is reached'
+    $info.paceShort = $hb + ' limit reached'
+    if ($hu -gt $Now) {
+      $info.reset = 'Back when the ' + $hb + ' limit resets, ' + (Format-Due $hu) + $script:Dot + 'in ' + (Format-Left ($hu - $Now))
+      $info.resetShort = 'back ' + (Format-Due $hu) + ' (' + (Format-Left ($hu - $Now)) + ')'
+      $info.outShort = 'held, back ' + (Format-Due $hu)
+    } else {
+      $info.reset = 'The ' + $hb + ' limit reset at ' + (Format-Due $hu) + ': waiting for a new reading'
+      $info.resetShort = $hb + ' reset, refreshing'
+      $info.stale = $true
+    }
+    return $info
+  }
   if ($W.idle -or -not $W.resetsAt) {
     $info.reset = 'Not started: begins with your next message'; $info.resetShort = 'starts with your next message'
     return $info
@@ -1078,7 +1144,7 @@ function Get-SummaryText([int64]$Now, [switch]$Short) {
       $parts = @(foreach ($w in @($p.windows)) {
           if ($w.scoped -and [double]$w.pct -le 0) { continue }
           $i = Get-RowInfo $w $Now
-          $s = '{0} {1}% left' -f $w.label, (Get-UsedLeft $(if ($w.idle) { 0 } else { $i.pct })).left
+          $s = $w.label + ' ' + (Get-LeftText $w $i)
           if ($i.outShort) { $s += ' (' + $i.outShort + ')' }
           $s
         })
@@ -1093,8 +1159,7 @@ function Get-SummaryText([int64]$Now, [switch]$Short) {
       foreach ($w in @($p.windows)) {
         if ($w.scoped -and [double]$w.pct -le 0) { continue }
         $i = Get-RowInfo $w $Now
-        $ul = Get-UsedLeft $(if ($w.idle) { 0 } else { $i.pct })
-        [void]$L.Add(('    {0} {1}% left, {2}% used: {3}' -f $w.label, $ul.left, $ul.used, $i.reset))
+        [void]$L.Add(('    {0} {1}: {2}' -f $w.label, (Get-LeftText $w $i -Long), $i.reset))
         if ($i.pace) { [void]$L.Add('      ' + $i.pace) }
       }
       if ($p.extra) { [void]$L.Add(('    Extra usage spent: {0:N2} {1}' -f [double]$p.extra.amount, $p.extra.currency)) }
@@ -1632,8 +1697,10 @@ function Add-Row($Panel, $W, [string]$Accent, [int64]$Now, [bool]$Stale) {
   $top = New-Object Windows.Controls.DockPanel
   $ul = Get-UsedLeft $i.pct
   if ($W.idle) { $ul = Get-UsedLeft 0 }
+  $usedText = '{0}% used' -f $ul.used
+  if ($i.held) { $ul = @{ used = 100; left = 0 }; $usedText = 'held' }
   $pt = New-Text ('{0}% left' -f $ul.left) 12.5 $script:C.Text 'SemiBold'
-  if (-not $script:State.compact) { $pt.Inlines.InsertBefore($pt.Inlines.FirstInline, (New-Run (('{0}% used' -f $ul.used) + $script:Dot) $script:C.Faint 11.5)) }
+  if (-not $script:State.compact) { $pt.Inlines.InsertBefore($pt.Inlines.FirstInline, (New-Run ($usedText + $script:Dot) $script:C.Faint 11.5)) }
   $pt.Margin = New-Thickness 12 0 0 0
   [Windows.Controls.DockPanel]::SetDock($pt, [Windows.Controls.Dock]::Right)
   [void]$top.Children.Add($pt)
@@ -1646,8 +1713,9 @@ function Add-Row($Panel, $W, [string]$Accent, [int64]$Now, [bool]$Stale) {
   }
   [void]$top.Children.Add($tb)
   [void]$row.Children.Add($top)
-  [void]$row.Children.Add((New-Bar $i.pct $i.projected $color))
+  [void]$row.Children.Add((New-Bar $(if ($i.held) { 100 } else { $i.pct }) $i.projected $color))
   $tip = $W.label + ': ' + $ul.left + '% left, ' + $ul.used + '% used' + "`n" + $i.reset
+  if ($i.held) { $tip = $W.label + ': 0% left' + "`n" + $i.reset }
   if ($i.pace) { $tip += "`n" + $i.pace }
   $row.ToolTip = $tip
   [void]$Panel.Children.Add($row)
@@ -1905,7 +1973,7 @@ function New-Card([int64]$Now) {
       $bar.Margin = New-Thickness 0 1 0 0
       [Windows.Controls.Grid]::SetColumn($bar, 1)
       [void]$g.Children.Add($bar)
-      $pt = New-Text ('{0}%' -f (Get-UsedLeft $i.pct).left) 12.5 $script:C.Text 'SemiBold'
+      $pt = New-Text ('{0}%' -f $(if ($i.held) { 0 } else { (Get-UsedLeft $i.pct).left })) 12.5 $script:C.Text 'SemiBold'
       $pt.Inlines.Add((New-Run ' left' $script:C.Faint 10.5))
       $pt.HorizontalAlignment = 'Right'
       [Windows.Controls.Grid]::SetColumn($pt, 2)
@@ -2179,8 +2247,7 @@ function Fill-Summary {
     foreach ($w in @($p.windows)) {
       if ($w.scoped -and [double]$w.pct -le 0) { continue }
       $i = Get-RowInfo $w $now
-      $ul = Get-UsedLeft $(if ($w.idle) { 0 } else { $i.pct })
-      $t = Add-SumText $b ('{0}  {1}% left, {2}% used' -f $w.label, $ul.left, $ul.used) $script:C.Text 12 'Normal' 3 13
+      $t = Add-SumText $b ('{0}  {1}' -f $w.label, (Get-LeftText $w $i -Long)) $script:C.Text 12 'Normal' 3 13
       $t.Inlines.Add((New-Run ('   ' + $i.reset) $script:C.Sub 12))
       if ($i.pace) {
         $pc = $script:C.Sub
