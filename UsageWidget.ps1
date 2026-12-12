@@ -100,7 +100,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # The release this copy is. A release's tag must match it (the release workflow checks).
-$script:Version = '1.0.1'
+$script:Version = '1.0.2'
 $script:UpdateFrom = 'https://github.com/B2CPROS/usage-widget/releases/latest/download'
 if ($env:USAGE_WIDGET_FROM) { $script:UpdateFrom = $env:USAGE_WIDGET_FROM.TrimEnd('/') }
 $script:Self = $PSCommandPath
@@ -688,6 +688,14 @@ function Format-Left([double]$Sec) {
 # the header and status times, where today's time alone is enough.
 function Format-Due([int64]$Epoch) { [DateTimeOffset]::FromUnixTimeSeconds($Epoch).LocalDateTime.ToString('ddd MMM d h:mm tt') }
 
+# What is left of a limit leads its row, the part used beside it (Gord, 11 Dec 2026: "the
+# total usage/remaining is paramount"). Both come from one rounded figure, so they add to 100.
+# A window not yet started (its idle flag) has all of it left, on its row and in the summary.
+function Get-UsedLeft([double]$Pct) {
+  $u = [int][math]::Round([math]::Min(100, [math]::Max(0, $Pct)), [MidpointRounding]::AwayFromZero)
+  @{ used = $u; left = 100 - $u }
+}
+
 function Format-When([int64]$Epoch) {
   $t = [DateTimeOffset]::FromUnixTimeSeconds($Epoch).LocalDateTime
   $today = (Get-Date).Date
@@ -1070,7 +1078,7 @@ function Get-SummaryText([int64]$Now, [switch]$Short) {
       $parts = @(foreach ($w in @($p.windows)) {
           if ($w.scoped -and [double]$w.pct -le 0) { continue }
           $i = Get-RowInfo $w $Now
-          $s = '{0} {1:0}%' -f $w.label, $i.pct
+          $s = '{0} {1}% left' -f $w.label, (Get-UsedLeft $(if ($w.idle) { 0 } else { $i.pct })).left
           if ($i.outShort) { $s += ' (' + $i.outShort + ')' }
           $s
         })
@@ -1085,7 +1093,8 @@ function Get-SummaryText([int64]$Now, [switch]$Short) {
       foreach ($w in @($p.windows)) {
         if ($w.scoped -and [double]$w.pct -le 0) { continue }
         $i = Get-RowInfo $w $Now
-        [void]$L.Add(('    {0} {1:0}%: {2}' -f $w.label, $i.pct, $i.reset))
+        $ul = Get-UsedLeft $(if ($w.idle) { 0 } else { $i.pct })
+        [void]$L.Add(('    {0} {1}% left, {2}% used: {3}' -f $w.label, $ul.left, $ul.used, $i.reset))
         if ($i.pace) { [void]$L.Add('      ' + $i.pace) }
       }
       if ($p.extra) { [void]$L.Add(('    Extra usage spent: {0:N2} {1}' -f [double]$p.extra.amount, $p.extra.currency)) }
@@ -1618,11 +1627,13 @@ function Add-Row($Panel, $W, [string]$Accent, [int64]$Now, [bool]$Stale) {
   if ($Stale -or $i.stale) { $row.Opacity = 0.55 }
 
   # One line a bar, never wrapped: the label, when it resets and where the pace lands,
-  # then the percent at the right. The full sentences are in the tooltip.
+  # then the part used and what is left at the right, what is left in bold at the edge. The
+  # full sentences are in the tooltip.
   $top = New-Object Windows.Controls.DockPanel
-  $pctText = '{0:0}%' -f $i.pct
-  if ($W.idle) { $pctText = '0%' }
-  $pt = New-Text $pctText 12.5 $script:C.Text 'SemiBold'
+  $ul = Get-UsedLeft $i.pct
+  if ($W.idle) { $ul = Get-UsedLeft 0 }
+  $pt = New-Text ('{0}% left' -f $ul.left) 12.5 $script:C.Text 'SemiBold'
+  if (-not $script:State.compact) { $pt.Inlines.InsertBefore($pt.Inlines.FirstInline, (New-Run (('{0}% used' -f $ul.used) + $script:Dot) $script:C.Faint 11.5)) }
   $pt.Margin = New-Thickness 12 0 0 0
   [Windows.Controls.DockPanel]::SetDock($pt, [Windows.Controls.Dock]::Right)
   [void]$top.Children.Add($pt)
@@ -1636,7 +1647,7 @@ function Add-Row($Panel, $W, [string]$Accent, [int64]$Now, [bool]$Stale) {
   [void]$top.Children.Add($tb)
   [void]$row.Children.Add($top)
   [void]$row.Children.Add((New-Bar $i.pct $i.projected $color))
-  $tip = $W.label + ': ' + ('{0:0}' -f $i.pct) + '% used' + "`n" + $i.reset
+  $tip = $W.label + ': ' + $ul.left + '% left, ' + $ul.used + '% used' + "`n" + $i.reset
   if ($i.pace) { $tip += "`n" + $i.pace }
   $row.ToolTip = $tip
   [void]$Panel.Children.Add($row)
@@ -1878,7 +1889,7 @@ function New-Card([int64]$Now) {
       $row.Margin = New-Thickness 0 3 0 0
       if ($p.error -or $i.stale) { $row.Opacity = 0.55 }
       $g = New-Object Windows.Controls.Grid
-      foreach ($wd in 84, 0, 34) {
+      foreach ($wd in 84, 0, 50) {
         $cd = New-Object Windows.Controls.ColumnDefinition
         if ($wd) { $cd.Width = New-Object Windows.GridLength($wd) } else { $cd.Width = New-Object Windows.GridLength(1, [Windows.GridUnitType]::Star) }
         $g.ColumnDefinitions.Add($cd)
@@ -1894,7 +1905,8 @@ function New-Card([int64]$Now) {
       $bar.Margin = New-Thickness 0 1 0 0
       [Windows.Controls.Grid]::SetColumn($bar, 1)
       [void]$g.Children.Add($bar)
-      $pt = New-Text ('{0:0}%' -f $i.pct) 12.5 $script:C.Text 'SemiBold'
+      $pt = New-Text ('{0}%' -f (Get-UsedLeft $i.pct).left) 12.5 $script:C.Text 'SemiBold'
+      $pt.Inlines.Add((New-Run ' left' $script:C.Faint 10.5))
       $pt.HorizontalAlignment = 'Right'
       [Windows.Controls.Grid]::SetColumn($pt, 2)
       [void]$g.Children.Add($pt)
@@ -2167,7 +2179,8 @@ function Fill-Summary {
     foreach ($w in @($p.windows)) {
       if ($w.scoped -and [double]$w.pct -le 0) { continue }
       $i = Get-RowInfo $w $now
-      $t = Add-SumText $b ('{0}  {1:0}%' -f $w.label, $i.pct) $script:C.Text 12 'Normal' 3 13
+      $ul = Get-UsedLeft $(if ($w.idle) { 0 } else { $i.pct })
+      $t = Add-SumText $b ('{0}  {1}% left, {2}% used' -f $w.label, $ul.left, $ul.used) $script:C.Text 12 'Normal' 3 13
       $t.Inlines.Add((New-Run ('   ' + $i.reset) $script:C.Sub 12))
       if ($i.pace) {
         $pc = $script:C.Sub

@@ -1,6 +1,6 @@
 # Usage widget
 
-A small always-on-top Windows window showing your Claude, Codex, Gemini and Grok plan usage: each limit's percent used, when it resets, and where the current pace lands by the reset (red when it runs out early). It has a taskbar button whose hover card shows the same, a summary of today, the last 14 days and past weeks, and each model's tokens on this PC.
+A small always-on-top Windows window showing your Claude, Codex, Gemini and Grok plan usage: what is left of each limit and the part used, when it resets, and where the current pace lands by the reset (red when it runs out early). It has a taskbar button whose hover card shows the same, a summary of today, the last 14 days and past weeks, and each model's tokens on this PC.
 
 It is one PowerShell script for Windows PowerShell 5.1, which every Windows 10 and 11 PC has. Nothing else to install.
 
