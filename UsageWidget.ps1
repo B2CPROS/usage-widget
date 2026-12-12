@@ -100,7 +100,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # The release this copy is. A release's tag must match it (the release workflow checks).
-$script:Version = '1.0.0'
+$script:Version = '1.0.1'
 $script:UpdateFrom = 'https://github.com/B2CPROS/usage-widget/releases/latest/download'
 if ($env:USAGE_WIDGET_FROM) { $script:UpdateFrom = $env:USAGE_WIDGET_FROM.TrimEnd('/') }
 $script:Self = $PSCommandPath
@@ -462,9 +462,13 @@ $script:ModelScan = {
   # codex-run.ps1's log, where there is one, read whole each time (one short line a call). A
   # line from before 7 Dec 2026 names only its profile: its model is the profile's, in
   # .codex\<profile>.config.toml (or a [profiles.<name>] table of config.toml, where Codex
-  # kept them before), else config.toml's own. A call logged at over 50 million tokens is a
+  # kept them before), else config.toml's own. That model is the profile's when a scan first
+  # sees the line, kept in models.json from then on (11 Dec 2026): that evening all four
+  # profiles moved to gpt-6.3-astra, and the next scan put a week of calls that ran on
+  # gpt-6.2-sol and gpt-6.2-astra on the new model. A scan runs every few minutes, so the
+  # profile it reads is still the one the call ran on. A call logged at over 50 million tokens is a
   # misread count, not a call: on 1 Dec 2026 the log took a ten-digit number from Codex's answer.
-  function Read-CodexLog {
+  function Read-CodexLog($Frozen) {
     $log = Join-Path $env:USERPROFILE '.codex\b2c-usage.log'
     if (-not (Test-Path $log)) { return $null }
     $map = @{}; $def = ''; $sec = ''
@@ -482,7 +486,7 @@ $script:ModelScan = {
       $pm = Select-String -Path $pf.FullName -Pattern '^\s*model\s*=\s*"([^"]+)"' | Select-Object -First 1
       if ($pm) { $map[$pf.Name -replace '\.config\.toml$', ''] = $pm.Matches[0].Groups[1].Value }
     }
-    $F = @{ p = 'codex'; sums = @{} }
+    $F = @{ p = 'codex'; sums = @{}; frozen = @{} }
     foreach ($ln in (Get-Content $log)) {
       $c = $ln.Split([char]9)
       if ($c.Count -lt 6 -or $c[0].Length -lt 10) { continue }
@@ -495,15 +499,20 @@ $script:ModelScan = {
       $who = $c[1].Trim()
       $sp = $who.IndexOf(' ')
       if ($sp -gt 0) { $model = $who.Substring($sp + 1) -replace '@.*$', '' }
-      else { $model = $map[$who]; if (-not $model) { $model = $def }; if (-not $model) { $model = $who } }
+      else {
+        $lk = $c[0] + '|' + $who + '|' + $c[3].Trim()
+        $model = [string]$Frozen[$lk]
+        if (-not $model) { $model = $map[$who]; if (-not $model) { $model = $def }; if (-not $model) { $model = $who } }
+        $F.frozen[$lk] = $model
+      }
       Add-To $F ($day + '|' + $model) $n
     }
     $F
   }
 
   $files = @{}
+  $old = $null
   if (Test-Path $cachePath) {
-    $old = $null
     try { $old = Get-Content $cachePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
     if ($old -and $old.v -eq 1 -and $old.files) {
       foreach ($p in $old.files.PSObject.Properties) {
@@ -514,6 +523,9 @@ $script:ModelScan = {
       }
     }
   }
+
+  $frozen = @{}
+  if ($old -and $old.v -eq 1 -and $old.logModels) { $frozen = ConvertTo-Map $old.logModels }
 
   $roots = @(
     @{ p = 'claude'; dir = (Join-Path $env:USERPROFILE '.claude\projects'); filter = '*.jsonl' },
@@ -543,7 +555,7 @@ $script:ModelScan = {
   $totals = @{ claude = @{}; codex = @{}; gemini = @{} }
   $keep = @{}
   $logF = $null
-  try { $logF = Read-CodexLog } catch { $bad++ }
+  try { $logF = Read-CodexLog $frozen } catch { $bad++ }
   $all = @($files.GetEnumerator() | ForEach-Object { @{ path = $_.Key; f = $_.Value } })
   if ($logF) { $all += @{ path = ''; f = $logF } }
   foreach ($e in $all) {
@@ -564,6 +576,8 @@ $script:ModelScan = {
   $at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $secs = [math]::Round(([DateTime]::UtcNow - $t0).TotalSeconds, 1)
   $out = @{ v = 1; at = $at; secs = $secs; bad = $bad; totals = $totals; files = $keep }
+  # A failed log read keeps the models already fixed, rather than losing them.
+  if ($logF) { $out.logModels = $logF.frozen } elseif ($frozen.Count) { $out.logModels = $frozen }
   $tmp = "$cachePath.tmp"
   Set-Content -Path $tmp -Value (ConvertTo-Json -InputObject $out -Depth 6 -Compress) -Encoding UTF8
   Move-Item -Path $tmp -Destination $cachePath -Force
