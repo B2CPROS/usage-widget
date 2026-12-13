@@ -101,7 +101,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # The release this copy is. A release's tag must match it (the release workflow checks).
-$script:Version = '1.0.5'
+$script:Version = '1.0.6'
 $script:UpdateFrom = 'https://github.com/B2CPROS/usage-widget/releases/latest/download'
 if ($env:USAGE_WIDGET_FROM) { $script:UpdateFrom = $env:USAGE_WIDGET_FROM.TrimEnd('/') }
 $script:Self = $PSCommandPath
@@ -121,7 +121,12 @@ New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null
 
 #region The read (runs in a background runspace, so it is self-contained)
 $script:FetchScript = {
+  # Only (13 Dec 2026): the tools to read this time. None named reads all four, one after
+  # another (-Summary, -Once, -Snapshot); the widget itself reads Claude and Codex in one
+  # runspace, Antigravity in a second and Grok in a third (Start-Fetch).
+  param([string[]]$Only)
   $ErrorActionPreference = 'Stop'
+  function Test-Want([string]$N) { -not $Only -or $Only -contains $N }
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $ua = 'usage-widget/1.0'
@@ -140,7 +145,13 @@ $script:FetchScript = {
     if ($m -eq 'NOSIGNIN') { return "Not signed in to $Tool here" }
     if ($m -eq 'EXPIRED') { return "Sign-in expired: use $Tool once to renew" }
     if ($m -like 'AGY:*') { return $m.Substring(4) }
-    if ($m -like 'GROK:*') { return $m.Substring(5) }
+    if ($m -like 'GROK:*') {
+      # Grok's own words can run to a paragraph, which widened the whole widget (13 Dec 2026).
+      $t = $m.Substring(5)
+      if ($t -match '(?i)not ready within') { return 'Grok Build''s service was slow to start: retrying' }
+      if ($t.Length -gt 80) { $t = $t.Substring(0, 77).TrimEnd() + '...' }
+      return $t
+    }
     $code = $null
     try { $code = [int]$Err.Exception.Response.StatusCode } catch {}
     if ($code -eq 401 -or $code -eq 403) { return "Sign-in refused ($code): use $Tool once to renew" }
@@ -151,6 +162,7 @@ $script:FetchScript = {
 
   $claude = @{ ok = $false; error = $null; plan = $null; windows = @(); extra = $null }
   try {
+    if (-not (Test-Want 'claude')) { throw 'SKIP' }
     $path = Join-Path $env:USERPROFILE '.claude\.credentials.json'
     if (-not (Test-Path $path)) { throw 'NOSIGNIN' }
     $o = (Get-Content $path -Raw | ConvertFrom-Json).claudeAiOauth
@@ -191,6 +203,7 @@ $script:FetchScript = {
 
   $codex = @{ ok = $false; error = $null; plan = $null; windows = @(); limitReached = $false }
   try {
+    if (-not (Test-Want 'codex')) { throw 'SKIP' }
     $path = Join-Path $env:USERPROFILE '.codex\auth.json'
     if (-not (Test-Path $path)) { throw 'NOSIGNIN' }
     $t = (Get-Content $path -Raw | ConvertFrom-Json).tokens
@@ -232,6 +245,7 @@ $script:FetchScript = {
   # 11 Dec 2026: "why is claude listed under gemini"). Each group is its own pool (Set-Held).
   $gemini = @{ ok = $false; error = $null; plan = 'AI Pro'; windows = @() }
   try {
+    if (-not (Test-Want 'gemini')) { throw 'SKIP' }
     $agy = $null
     try { $agy = (Get-Command agy -ErrorAction Stop).Source } catch {}
     if (-not $agy) { $agy = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe' }
@@ -246,9 +260,11 @@ $script:FetchScript = {
     $psi.EnvironmentVariables['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
     $pr = [System.Diagnostics.Process]::Start($psi)
     $null = $pr.StandardError.ReadToEndAsync()
-    $raw = $pr.StandardOutput.ReadToEnd()
-    if (-not $pr.WaitForExit(30000)) { try { $pr.Kill() } catch {}; throw 'AGY:Antigravity usage read timed out' }
-    $j = $raw | ConvertFrom-Json
+    # Read as it comes, so the time limit holds (13 Dec 2026): a read to the end first waited
+    # for agy however long it took. 90 seconds: agy took 62 that day, past the 30 it had.
+    $outTask = $pr.StandardOutput.ReadToEndAsync()
+    if (-not $pr.WaitForExit(90000)) { try { $pr.Kill() } catch {}; throw 'AGY:Antigravity usage read timed out' }
+    $j = $outTask.Result | ConvertFrom-Json
     if ([string]$j.status -ne 'SUCCESS') {
       if ([string]$j.error -match 'auth') { throw 'AGY:Not signed in to Antigravity: run agy once' }
       throw 'AGY:Antigravity usage read failed'
@@ -289,6 +305,7 @@ $script:FetchScript = {
   # only with an API key or another model endpoint (no plan pool): no row.
   $grok = @{ ok = $false; error = $null; plan = $null; windows = @(); extra = $null }
   try {
+    if (-not (Test-Want 'grok')) { throw 'SKIP' }
     $gh = $env:GROK_HOME
     if (-not $gh) { $gh = Join-Path $env:USERPROFILE '.grok' }
     $gx = Join-Path $gh 'bin\grok.exe'
@@ -303,10 +320,14 @@ $script:FetchScript = {
       # No update check from the widget's read, so no updater of Grok's can open a window
       # (agy's did: see the Gemini read). Grok updates itself whenever it is used.
       $psi.EnvironmentVariables['GROK_DISABLE_AUTOUPDATER'] = '1'
+      # Grok waits 60 seconds for its background service and then gives up, too soon on a busy
+      # PC (13 Dec 2026: "not ready within 60s"). 100, inside the 120 the widget waits below.
+      $psi.EnvironmentVariables['GROK_AGENT_HOST_READY_TIMEOUT_SECS'] = '100'
       $pr = [System.Diagnostics.Process]::Start($psi)
       $errTask = $pr.StandardError.ReadToEndAsync()
       $outTask = $pr.StandardOutput.ReadToEndAsync()
-      if (-not $pr.WaitForExit(45000)) { try { $pr.Kill() } catch {}; throw 'GROK:Grok Build usage read timed out' }
+      # 120 seconds (13 Dec 2026): Grok Build took 90 that day, past the 45 it had.
+      if (-not $pr.WaitForExit(120000)) { try { $pr.Kill() } catch {}; throw 'GROK:Grok Build usage read timed out' }
       $global:UsageWidgetGrokAt = $now
       $err = [string]$errTask.Result
       $j = $null
@@ -340,7 +361,10 @@ $script:FetchScript = {
     if ([string]$_.Exception.Message -eq 'NOGROK') { $grok = $null } else { $grok.error = Get-Reason 'Grok Build' $_ }
   }
 
-  @{ at = $now; claude = $claude; codex = $codex; gemini = $gemini; grok = $grok }
+  # Only the tools asked for: Merge-Reading leaves the others as they were.
+  $res = @{ at = $now }
+  foreach ($n in 'claude', 'codex', 'gemini', 'grok') { if (Test-Want $n) { $res[$n] = Get-Variable -Name $n -ValueOnly } }
+  $res
 }
 #endregion
 
@@ -718,7 +742,10 @@ function Get-LeftText($W, $I, [switch]$Long) {
 }
 
 function Merge-Reading($Res) {
+  $has = @($Res.Keys)
   foreach ($name in 'claude', 'codex', 'gemini', 'grok') {
+    # A reading of some tools only (each of Start-Fetch's reads): the others stay as they were.
+    if ($has -notcontains $name) { continue }
     $p = $Res.$name
     # Grok not read this time (no Grok open, read under 30 minutes ago): its row stays as it was.
     if ($p -and $p.skip) { continue }
@@ -2474,7 +2501,7 @@ function Update-View {
   $script:RowMemo = @{}
   try {
     $times = @(@($script:State.claude, $script:State.codex, $script:State.gemini, $script:State.grok) | Where-Object { $_ -and $_.at } | ForEach-Object { [int64]$_.at })
-    if ($script:Pending) { $script:Status = 'reading...' }
+    if ($script:Pending['plans']) { $script:Status = 'reading...' }
     elseif ($times.Count) { $script:Status = Format-When ($times | Measure-Object -Maximum).Maximum }
     else { $script:Status = '' }
     if ($script:Notice -and [DateTime]::UtcNow -lt $script:Notice.until) { $script:Status = $script:Notice.text }
@@ -2559,37 +2586,68 @@ function Complete-ModelScan {
   if ($script:SumWin) { try { Fill-Summary } catch { Write-Log ('summary: {0}' -f $_.Exception.Message) } }
 }
 
+# Three reads, each in a runspace of its own and merged as it finishes (13 Dec 2026). One
+# read of all four, one after another, had 75 seconds; that day Antigravity took 62 and Grok
+# 90, so from 12:19 PM every read was dropped, Claude's and Codex's figures with it, and the
+# widget showed them over 90 minutes old (Gord: "codex is not updating"). A tool's own time
+# limit ends its read first; a read's limit here is the backstop.
+$script:FetchGroups = @(
+  @{ name = 'plans'; only = @('claude', 'codex'); limit = 60 },
+  @{ name = 'gemini'; only = @('gemini'); limit = 110 },
+  @{ name = 'grok'; only = @('grok'); limit = 140 }
+)
+# The reads under way, by name; set here, before -Snapshot's first drawing reads it.
+$script:Pending = @{}
+
 function Start-Fetch {
   Start-ModelScan
-  if ($script:Pending) { return }
-  $ps = [powershell]::Create()
-  $ps.Runspace = $script:Runspace
-  [void]$ps.AddScript($script:FetchScript)
-  $script:Pending = @{ ps = $ps; handle = $ps.BeginInvoke(); started = [DateTime]::UtcNow }
+  foreach ($g in $script:FetchGroups) {
+    # Still reading, or still stopping (its runspace runs one read at a time).
+    if ($script:Pending[$g.name]) { continue }
+    $ps = [powershell]::Create()
+    $ps.Runspace = $script:Runspaces[$g.name]
+    [void]$ps.AddScript($script:FetchScript).AddParameter('Only', [string[]]$g.only)
+    $script:Pending[$g.name] = @{ ps = $ps; handle = $ps.BeginInvoke(); started = [DateTime]::UtcNow; group = $g; stopping = $false }
+  }
   Update-View
   $script:Check.Start()
 }
 
 function Complete-Fetch {
-  $p = $script:Pending
-  if (-not $p) { $script:Check.Stop(); return }
-  if (-not $p.handle.IsCompleted) {
-    if (([DateTime]::UtcNow - $p.started).TotalSeconds -gt 75) {
-      Write-Log 'read timed out'
-      try { $p.ps.Stop() } catch {}
-      $p.ps.Dispose(); $script:Pending = $null; $script:Check.Stop(); Update-View
+  if (-not $script:Pending.Count) { $script:Check.Stop(); return }
+  $merged = $false
+  foreach ($name in @($script:Pending.Keys)) {
+    $p = $script:Pending[$name]
+    if (-not $p.handle.IsCompleted) {
+      if (-not $p.stopping -and ([DateTime]::UtcNow - $p.started).TotalSeconds -gt $p.group.limit) {
+        Write-Log ('{0} read timed out' -f $name)
+        # Asked to stop without waiting: a stop waits for the call the read is in, and the
+        # widget's only thread would wait with it. Its tools keep their last reading, marked.
+        try { [void]$p.ps.BeginStop($null, $null) } catch {}
+        $p.stopping = $true
+        $r = @{ at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+        foreach ($n in $p.group.only) { $r[$n] = @{ ok = $false; error = 'Usage read timed out' } }
+        Merge-Reading $r
+        $merged = $true
+      }
+      continue
     }
-    return
+    $script:Pending.Remove($name)
+    try {
+      if (-not $p.stopping) {
+        $out = $p.ps.EndInvoke($p.handle)
+        foreach ($er in $p.ps.Streams.Error) { Write-Log ('{0} read error: {1}' -f $name, $er) }
+        $res = @($out)[-1]
+        if ($res) { Merge-Reading $res; $merged = $true }
+      }
+    } catch { Write-Log ('{0} read failed: {1}' -f $name, $_.Exception.Message) }
+    finally { $p.ps.Dispose() }
   }
-  try {
-    $out = $p.ps.EndInvoke($p.handle)
-    foreach ($er in $p.ps.Streams.Error) { Write-Log ('read error: {0}' -f $er) }
-    $res = @($out)[-1]
-    if ($res) { Merge-Reading $res }
-  } catch { Write-Log ('read failed: {0}' -f $_.Exception.Message) }
-  finally { $p.ps.Dispose(); $script:Pending = $null; $script:Check.Stop() }
-  Update-View
-  if ($script:SumWin) { try { Fill-Summary } catch { Write-Log ('summary: {0}' -f $_.Exception.Message) } }
+  if (-not $script:Pending.Count) { $script:Check.Stop() }
+  if ($merged) {
+    Update-View
+    if ($script:SumWin) { try { Fill-Summary } catch { Write-Log ('summary: {0}' -f $_.Exception.Message) } }
+  }
 }
 
 #region Updates (7 Dec 2026): a daily look at the latest release, and the update on a click
@@ -2933,15 +2991,15 @@ $menu.Add_Opened({
   })
 $script:Frame.ContextMenu = $menu
 
-$script:Runspace = [runspacefactory]::CreateRunspace()
-$script:Runspace.Open()
+# One runspace a read (Start-Fetch), each kept from read to read: Grok's remembers its last read.
+$script:Runspaces = @{}
+foreach ($g in $script:FetchGroups) { $rs = [runspacefactory]::CreateRunspace(); $rs.Open(); $script:Runspaces[$g.name] = $rs }
 $script:ModelRunspace = [runspacefactory]::CreateRunspace()
 $script:ModelRunspace.Open()
 $script:ModelPending = $null
 $script:ModelCheck = New-Object Windows.Threading.DispatcherTimer
 $script:ModelCheck.Interval = [TimeSpan]::FromSeconds(2)
 $script:ModelCheck.Add_Tick({ Complete-ModelScan })
-$script:Pending = $null
 $script:Check = New-Object Windows.Threading.DispatcherTimer
 $script:Check.Interval = [TimeSpan]::FromMilliseconds(400)
 $script:Check.Add_Tick({ Complete-Fetch })
@@ -2950,7 +3008,7 @@ $script:Poll.Interval = [TimeSpan]::FromMinutes($script:PollMinutes)
 $script:Poll.Add_Tick({ Start-Fetch })
 $script:Clock = New-Object Windows.Threading.DispatcherTimer
 $script:Clock.Interval = [TimeSpan]::FromSeconds(30)
-$script:Clock.Add_Tick({ if (-not $script:Pending) { Update-View } })
+$script:Clock.Add_Tick({ if (-not $script:Pending['plans']) { Update-View } })
 $script:UpdateTimer = New-Object Windows.Threading.DispatcherTimer
 $script:UpdateTimer.Interval = [TimeSpan]::FromMilliseconds(500)
 $script:UpdateTimer.Add_Tick({ try { Complete-UpdateCheck } catch { $script:UpdateTimer.Stop(); $script:UpdateTask = $null; Write-Log ('update check: {0}' -f $_.Exception.Message) } })
@@ -2993,7 +3051,8 @@ catch { Write-Log ('widget stopped: {0}' -f $_.Exception.Message) }
 finally {
   foreach ($t in $script:Poll, $script:Clock, $script:Check, $script:Wake, $script:ModelCheck, $script:UpdateTimer) { try { $t.Stop() } catch {} }
   if ($script:ModelPending) { try { $script:ModelPending.ps.Stop() } catch {} }
-  try { $script:Runspace.Close() } catch {}
+  # Not waited for: a read still in a tool's call would hold the widget open.
+  foreach ($rs in $script:Runspaces.Values) { try { [void]$rs.CloseAsync() } catch {} }
   try { $script:ModelRunspace.Close() } catch {}
   try { $script:ShowEvent.Dispose() } catch {}
   try { $script:Mutex.ReleaseMutex() } catch {}
